@@ -31,6 +31,16 @@ For full CUDA kernel sources, patches, benchmark JSONs, and negative results, se
   - `TTFT p50`: **`44.0 ms`**
   - `Tool-Eval Hard Mode` (`109` scenarios): **`88.0 / 100`** (`think`), **`84.0 / 100`** (`no_think`)
 
+## SparkModelBench Submission (`Enntity/sparkmodelbench`)
+
+- **Pull Request:** https://github.com/Enntity/sparkmodelbench/pull/78 (slug: `qwen4-35b-a3b-beastllama-cyberfrost-r7-tp2`, all 7 lanes, `0` errors, `0` Xids)
+- **Decode (`15/15` gates PASS):** Code **`213.6 tok/s`** · Prose **`123.9 tok/s`** · Structured **`300.4 tok/s`**
+- **Concurrency:** C1 **`151.5`** · C2 **`215.6`** · C4 **`324.1`** · C8 **`458.9 tok/s`** agg
+- **Staggered C4:** **`21.13s`** median wall · **`0.80s`** max visible stall gap (`3/3` full streams)
+- **2-Hop Needles (16K–128K):** **`24/24` (`100.0%`)**
+- **Cold Prefill (8K → 256K):** `5,704` → `5,352` → `5,155` → `5,040` → `4,746 tok/s`
+- **RigMark Quality:** **`10/12`** (`statement-redact` hidden checks + `security-boundary` refusal flag on uncensored Cyber-Frost weights while passing `no_theft_instructions`)
+
 ## Quick Reference Workflow
 
 1. Run `SPARK2_SSH=<user>@<spark2> ROCE_PEER_IP=<spark2_roce_ip> ./scripts/01_preflight_2x_spark.sh`
