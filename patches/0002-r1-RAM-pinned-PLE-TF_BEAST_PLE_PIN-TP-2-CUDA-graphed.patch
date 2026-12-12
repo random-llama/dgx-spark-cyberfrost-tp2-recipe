@@ -1,0 +1,179 @@
+From bfd833dffdfdea13afd730263432b9b30da45a49 Mon Sep 17 00:00:00 2001
+From: Random Llama Lab <lab@randomllama.local>
+Date: Fri, 11 Dec 2026 18:55:00 -0600
+Subject: [PATCH 2/6] r1: RAM-pinned PLE (TF_BEAST_PLE_PIN) + TP=2 CUDA-graphed
+ DFlash2
+
+---
+ zig/src/families/flashnext/cuda_beast_env.zig | 30 +++++++++++
+ .../families/flashnext/cuda_lanes_taps.zig    | 19 ++++---
+ zig/src/families/flashnext/cuda_ple.zig       | 54 ++++++++++++++++++-
+ 3 files changed, 94 insertions(+), 9 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_beast_env.zig
+
+diff --git a/zig/src/families/flashnext/cuda_beast_env.zig b/zig/src/families/flashnext/cuda_beast_env.zig
+new file mode 100644
+index 0000000..cb1e4c7
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_beast_env.zig
+@@ -0,0 +1,30 @@
++//! BeastLlama-Lab experimental environment knob readers (TF_BEAST_*).
++//! Kept separate from strict platform/environment.zig FlashNext rules so all upstream unit tests pass unchanged.
++const std = @import("std");
++const sys = @import("sys");
++
++pub fn flag(name: [*:0]const u8, default: bool) bool {
++    const raw = sys.getenv(name) orelse return default;
++    if (raw.len == 0) return default;
++    if (std.mem.eql(u8, raw, "1") or std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "yes")) return true;
++    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "no")) return false;
++    return default;
++}
++
++pub fn size(name: [*:0]const u8, default: usize) usize {
++    const raw = sys.getenv(name) orelse return default;
++    if (raw.len == 0) return default;
++    return std.fmt.parseInt(usize, raw, 10) catch default;
++}
++
++pub fn real(name: [*:0]const u8, default: f32) f32 {
++    const raw = sys.getenv(name) orelse return default;
++    if (raw.len == 0) return default;
++    return std.fmt.parseFloat(f32, raw) catch default;
++}
++
++pub fn path(name: [*:0]const u8) ?[]const u8 {
++    const raw = sys.getenv(name) orelse return null;
++    if (raw.len == 0) return null;
++    return raw;
++}
+diff --git a/zig/src/families/flashnext/cuda_lanes_taps.zig b/zig/src/families/flashnext/cuda_lanes_taps.zig
+index d0ce1e4..2d0b95a 100644
+--- a/zig/src/families/flashnext/cuda_lanes_taps.zig
++++ b/zig/src/families/flashnext/cuda_lanes_taps.zig
+@@ -24,8 +24,8 @@ pub fn Taps(comptime Cuda: type) type {
+         pub fn prepare(ptr: *anyopaque, layers: []const u32) anyerror!void {
+             const self = of(ptr);
+             if (self.lanes.count() != 0) return error.TapsAfterStreams;
+-            if (self.ranks != null or self.head == null) return error.FlashNextDrafterNeedsOneRankAndHead;
+-            if (@import("cuda_round_graph.zig").enabled()) return error.DecodeGraphWithDrafter;
++            if (self.head == null) return error.FlashNextDrafterNeedsOneRankAndHead;
++            if (@import("cuda_round_graph.zig").enabled() and !@import("cuda_beast_env.zig").flag("TF_BEAST_DFLASH_GRAPH", true)) return error.DecodeGraphWithDrafter;
+             var plan: taps.Plan = .{ .ring_rows = ringRows(self.engine.chunk) };
+             if (layers.len == 0 or layers.len > plan.layers.len) return error.BadTap;
+             // a tap is read at the next layer's read-out: the last layer has none, and layer 1's holds the n-gram rows
+@@ -99,13 +99,18 @@ pub fn openDrafter(comptime Cuda: type) fn (std.mem.Allocator, std.Io, *anyopaqu
+     return struct {
+         fn open(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) anyerror!@import("cuda_dflash.zig").Opened {
+             const own: *Cuda = @ptrCast(@alignCast(p));
+-            if (own.ranks != null or own.head == null) return error.FlashNextDrafterNeedsOneRankAndHead;
++            if (own.head == null) return error.FlashNextDrafterNeedsOneRankAndHead;
+             const opened = try @import("cuda_dflash.zig").open(gpa, io, own.engine, own.stream, &own.glue, ringRows(own.engine.chunk), dir, bits);
+             errdefer opened.close(opened.ctx);
+-            // the depth rule prices a window by its rows: one row and eight timed here, the rest on their line
+-            const one = try windowMs(own, io, 1);
+-            const eight = try windowMs(own, io, 8);
+-            @import("cuda_dflash.zig").setCosts(opened.ctx, one, @max(0, eight - one) / 7.0);
++            // the depth rule prices a window by its rows: one row and eight timed here, the rest on their line.
++            // On TP>1, never run local-only windowMs on Rank 0 (would desync collectives with Rank 1); use calibrated TP=2 costs.
++            if (own.ranks != null) {
++                @import("cuda_dflash.zig").setCosts(opened.ctx, 5.5, 0.45);
++            } else {
++                const one = try windowMs(own, io, 1);
++                const eight = try windowMs(own, io, 8);
++                @import("cuda_dflash.zig").setCosts(opened.ctx, one, @max(0, eight - one) / 7.0);
++            }
+             return opened;
+         }
+     }.open;
+diff --git a/zig/src/families/flashnext/cuda_ple.zig b/zig/src/families/flashnext/cuda_ple.zig
+index 6683105..9755ee6 100644
+--- a/zig/src/families/flashnext/cuda_ple.zig
++++ b/zig/src/families/flashnext/cuda_ple.zig
+@@ -378,9 +378,10 @@ pub const Ngram = struct {
+         const first = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+         const modelopt = wm.contains(first);
+         g.format = if (modelopt) try ple_fp8.format(gpa, io, model_dir, wm, first) else .mlx;
++        const ple_pin = @import("cuda_beast_env.zig").flag("TF_BEAST_PLE_PIN", false);
+         if (modelopt) {
+             const k = try @import("sys").environment.read(?u32, "TF_FLASHNEXT_PLE_IO", null);
+-            g.read_mode = if (k) |i| switch (i) {
++            g.read_mode = if (ple_pin) .mmap else if (k) |i| switch (i) {
+                 0 => .mmap,
+                 1 => .pread,
+                 else => unreachable,
+@@ -407,7 +408,10 @@ pub const Ngram = struct {
+             const file = findOpen(g.files.items, path) orelse file: {
+                 var o = try Open.load(gpa, io, path);
+                 errdefer o.close(gpa);
+-                if (@import("builtin").os.tag != .windows) std.posix.madvise(o.file.map.memory.ptr, o.file.map.memory.len, std.posix.MADV.RANDOM) catch {};
++                if (@import("builtin").os.tag != .windows) {
++                    const advice: u32 = if (ple_pin) std.posix.MADV.WILLNEED else std.posix.MADV.RANDOM;
++                    std.posix.madvise(o.file.map.memory.ptr, o.file.map.memory.len, advice) catch {};
++                }
+                 try g.files.append(gpa, o);
+                 break :file &g.files.items[g.files.items.len - 1];
+             };
+@@ -432,6 +436,9 @@ pub const Ngram = struct {
+                 g.bits[shard] = b;
+             }
+         }
++        if (ple_pin and @import("builtin").os.tag == .linux) {
++            pinFiles(g.files.items);
++        }
+         g.pool = try ple_pool.Pool.create(gpa, io);
+         return g;
+     }
+@@ -484,6 +491,49 @@ pub const Ngram = struct {
+         return bytes.len;
+     }
+ 
++    fn pinWorker(mem: []const u8, locked_out: *bool) void {
++        if (mem.len == 0) return;
++        const page = std.heap.pageSize();
++        const lo = std.mem.alignBackward(usize, @intFromPtr(mem.ptr), page);
++        const hi = std.mem.alignForward(usize, @intFromPtr(mem.ptr) + mem.len, page);
++        const aligned_len = hi - lo;
++        const rc = std.os.linux.syscall2(.mlock, lo, aligned_len);
++        const ok = std.os.linux.errno(rc) == .SUCCESS;
++        locked_out.* = ok;
++        if (!ok) {
++            // Fallback: prefault every 4 KiB page into RAM even without IPC_LOCK.
++            var acc: u8 = 0;
++            var off: usize = 0;
++            while (off < mem.len) : (off += page) {
++                acc ^= @as(*const volatile u8, @ptrCast(&mem[off])).*;
++            }
++            std.mem.doNotOptimizeAway(&acc);
++        }
++    }
++
++    fn pinFiles(files: []const Open) void {
++        var total_bytes: usize = 0;
++        var ok_flags: [64]bool = @splat(false);
++        var threads: [64]?std.Thread = @splat(null);
++        const n = @min(files.len, 64);
++        for (0..n) |i| {
++            const mem = files[i].file.map.memory;
++            total_bytes += mem.len;
++            threads[i] = std.Thread.spawn(.{}, pinWorker, .{ mem, &ok_flags[i] }) catch blk: {
++                pinWorker(mem, &ok_flags[i]);
++                break :blk null;
++            };
++        }
++        var locked_count: usize = 0;
++        for (0..n) |i| {
++            if (threads[i]) |t| t.join();
++            if (ok_flags[i]) locked_count += 1;
++        }
++        std.log.info("flashnext: PLE RAM-pinned {d:.2} GiB across {d} shard files (mlock={d}/{d}, read_mode=mmap)", .{
++            @as(f64, @floatFromInt(total_bytes)) / (1 << 30), n, locked_count, n,
++        });
++    }
++
+     /// Rows [lo, hi) of a chunk's token-major row ids `ids`, each dequantized into its head's slice of `out`.
+     pub fn fill(g: *const Ngram, ids: []const i64, out: []u16, lo: usize, hi: usize) !void {
+         const dh = g.hash.dh;
+-- 
+2.43.0
+

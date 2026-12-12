@@ -1,0 +1,55 @@
+From d58a6a1f716fc5b7ad90ad0b95f4d72c0e68bcb0 Mon Sep 17 00:00:00 2001
+From: Random Llama Lab <lab@randomllama.local>
+Date: Fri, 11 Dec 2026 18:26:34 -0600
+Subject: [PATCH 1/6] r0: fix TP=2 follower single-stream verify logits
+ fallback
+
+---
+ zig/src/families/flashnext/cuda_mtp_ops.zig     | 9 +++++++--
+ zig/src/families/flashnext/cuda_rank_engine.zig | 2 +-
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_mtp_ops.zig b/zig/src/families/flashnext/cuda_mtp_ops.zig
+index 608f9fe..9a6a4ae 100644
+--- a/zig/src/families/flashnext/cuda_mtp_ops.zig
++++ b/zig/src/families/flashnext/cuda_mtp_ops.zig
+@@ -330,8 +330,12 @@ pub fn Ops(comptime Tri: type) type {
+             return module.draftMany(o, ds, nexts, rows, counts, positions, sms, confidences, outs);
+         }
+ 
+-        /// One forward over the window `ids` from seq.fed: each row's scores in d.logits, its streams in d.streams.
++        /// One forward over the window `ids` from seq.fed: each row's scores in d.logits (or fallback_logits on follower), its streams in d.streams.
+         pub fn verify(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32) !void {
++            return o.verifyWithLogits(seq, d, ids, 0);
++        }
++
++        pub fn verifyWithLogits(o: Self, seq: *prompt.Seq, d: *Draft, ids: []const u32, fallback_logits: u64) !void {
+             if (o.main) |m| return m.verify(m.ptr, seq, d, ids);
+             o.e.round_graph.clear();
+             const n = ids.len;
+@@ -344,7 +348,8 @@ pub fn Ops(comptime Tri: type) type {
+             d.rows = n;
+             d.history = seq.history;
+             @memcpy(d.ids[0..n], ids);
+-            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = d.logits.ptr, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() };
++            const out_logits = if (d.logits.ptr != 0) d.logits.ptr else fallback_logits;
++            const hooks: batch.Hooks = .{ .logits = .all, .logits_out = out_logits, .keep = if (keeps) &d.keep else null, .streams = d.streams.ptr, .host_logits = @import("cuda_batch_state.zig").verifyHostLogits() };
+             try verifyTail(o, seq, d, ids, hooks, keeps);
+             d.open = keeps;
+             d.open_logged_nostore = keeps and d.log != null;
+diff --git a/zig/src/families/flashnext/cuda_rank_engine.zig b/zig/src/families/flashnext/cuda_rank_engine.zig
+index 274c24d..20c63bd 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine.zig
+@@ -522,7 +522,7 @@ pub const Session = struct {
+                 for (ids[0..n], 0..) |*id, i| id.* = std.mem.readInt(u32, payload[i * 4 ..][0..4], .little);
+                 try tokenIds(ids[0..n]);
+                 const ops: mtp.Ops(Tri) = .{ .e = s.engine, .tri = tri, .h = undefined };
+-                try ops.verify(q, try s.window(q), ids[0..n]);
++                try ops.verifyWithLogits(q, try s.window(q), ids[0..n], logits);
+             },
+             .verify_many => try verify_rows.receive(s, Tri, tri, h, payload, logits),
+             .keep => {
+-- 
+2.43.0
+

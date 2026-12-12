@@ -1,0 +1,97 @@
+From cc49da58f6b3d82e2b2272cb286995b2abec76ef Mon Sep 17 00:00:00 2001
+From: Random Llama Lab <lab@randomllama.local>
+Date: Fri, 11 Dec 2026 19:10:15 -0600
+Subject: [PATCH 4/6] r3: Roofline-Split W8A8 Prefill Shadow
+ (TF_BEAST_PREFILL_SHADOW=1, M>=128)
+
+---
+ .../families/flashnext/cuda_projection.zig    | 24 ++++++++++++++++++-
+ zig/src/families/flashnext/cuda_tiles.zig     |  3 ++-
+ .../families/flashnext/cuda_zero_slice.zig    |  3 ++-
+ 3 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/flashnext/cuda_projection.zig b/zig/src/families/flashnext/cuda_projection.zig
+index 48dfaa0..a5b9eab 100644
+--- a/zig/src/families/flashnext/cuda_projection.zig
++++ b/zig/src/families/flashnext/cuda_projection.zig
+@@ -7,19 +7,35 @@ pub const Projection = struct {
+     w: cuda.DeviceBuffer,
+     s: cuda.DeviceBuffer,
+     b: cuda.DeviceBuffer,
++    shadow_w: cuda.DeviceBuffer,
++    shadow_s: cuda.DeviceBuffer,
++    headk4_q: cuda.DeviceBuffer,
++    headk4_s: cuda.DeviceBuffer,
++    headk4_z: cuda.DeviceBuffer,
+     n: usize,
+     k: usize,
+     native: ?cuda.qmmf.Weight = null,
++    shadow_native: ?cuda.qmmf.Weight = null,
+ 
+     pub fn free(self: *Projection) void {
+         self.w.free();
+         self.s.free();
+         self.b.free();
++        self.shadow_w.free();
++        self.shadow_s.free();
++        self.headk4_q.free();
++        self.headk4_s.free();
++        self.headk4_z.free();
+     }
+ 
+     pub fn empty(d: *const cuda.Driver) Projection {
+         const z: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
+-        return .{ .w = z, .s = z, .b = z, .n = 0, .k = 0 };
++        return .{
++            .w = z, .s = z, .b = z,
++            .shadow_w = z, .shadow_s = z,
++            .headk4_q = z, .headk4_s = z, .headk4_z = z,
++            .n = 0, .k = 0,
++        };
+     }
+ };
+ 
+@@ -42,6 +58,12 @@ pub fn dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safeten
+     p.n = n;
+     p.k = k;
+     p.native = cuda.modelopt.bf16Weight(p.w.ptr, n, k);
++    if (n <= 65536 and @import("cuda_beast_env.zig").flag("TF_BEAST_PREFILL_SHADOW", false)) {
++        var sh = try denseFp8g(gpa, driver, t);
++        p.shadow_w = sh.w;
++        p.shadow_s = sh.s;
++        p.shadow_native = sh.native;
++    }
+     return p;
+ }
+ 
+diff --git a/zig/src/families/flashnext/cuda_tiles.zig b/zig/src/families/flashnext/cuda_tiles.zig
+index 7c3e0c1..75c82e7 100644
+--- a/zig/src/families/flashnext/cuda_tiles.zig
++++ b/zig/src/families/flashnext/cuda_tiles.zig
+@@ -34,7 +34,8 @@ fn sweepOf(m: usize, bm: usize, k: usize) usize {
+ 
+ /// x [m, k] times w: the native lane, the 16-row lane tile, or from 64 rows the prompt tile (folded with K slices).
+ pub fn matmul(k: *const Kernels, stream: cuda.Stream, x: u64, xs: u64, w: Q4, out: u64, part: u64, native_part: u64, m: usize, sk: usize) !usize {
+-    if (w.native) |native| {
++    if (w.native) |base_native| {
++        const native = if (m >= 128) (w.shadow_native orelse base_native) else base_native;
+         if (sk == 1) {
+             try k.nativeMatmul(stream, x, w.k, m, native, out, native_part, .bf16);
+             return 1;
+diff --git a/zig/src/families/flashnext/cuda_zero_slice.zig b/zig/src/families/flashnext/cuda_zero_slice.zig
+index 17e91dc..c55f9b3 100644
+--- a/zig/src/families/flashnext/cuda_zero_slice.zig
++++ b/zig/src/families/flashnext/cuda_zero_slice.zig
+@@ -14,7 +14,8 @@ pub fn spends(native: bool, sk: usize, m: usize, n: usize, cap: usize) bool {
+ pub fn lane(k: *const parts.Kernels, stream: cuda.Stream, s: *parts.Scratch, zero: bool, x: u64, w: wt.Q4, part: u64, m: usize, sk: usize) !?usize {
+     if (part != s.part) return null;
+     if (spends(w.native != null, sk, m, w.n, s.cap)) s.part_zero = false;
+-    const native = w.native orelse return null;
++    const base_native = w.native orelse return null;
++    const native = if (m >= 128) (w.shadow_native orelse base_native) else base_native;
+     if (!zero or sk == 1) return null;
+     try k.nativeMatmul(stream, x, w.k, m, native, part, s.native_part, .f32);
+     return 1;
+-- 
+2.43.0
+

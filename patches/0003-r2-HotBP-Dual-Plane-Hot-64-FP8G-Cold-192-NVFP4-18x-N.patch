@@ -1,0 +1,1046 @@
+From a5277d3cccdc037f47649e78b58085973845f0bf Mon Sep 17 00:00:00 2001
+From: Random Llama Lab <lab@randomllama.local>
+Date: Fri, 11 Dec 2026 19:10:15 -0600
+Subject: [PATCH 3/6] r2: HotBP Dual-Plane (Hot-64 FP8G + Cold-192 NVFP4) + 18x
+ NVFP4 BF16 RoCE AllReduce
+
+---
+ Dockerfile.fast                               |   5 +
+ zig/kernels/cuda/headk4_shadow.cuh            | 160 ++++++++
+ zig/kernels/cuda/moe_coupled_routing.cuh      | 371 ++++++++++++++++++
+ zig/kernels/cuda/route_rows.cu                |  78 ++++
+ zig/src/cuda/route_rows.zig                   | 134 +++++++
+ .../families/flashnext/cuda_batch_state.zig   |   8 +
+ .../flashnext/cuda_fp8_experts_load.zig       |  30 ++
+ .../families/flashnext/cuda_mixed_experts.zig |  72 +++-
+ .../families/flashnext/cuda_moe_native.zig    |  43 +-
+ 9 files changed, 896 insertions(+), 5 deletions(-)
+ create mode 100644 Dockerfile.fast
+ create mode 100644 zig/kernels/cuda/headk4_shadow.cuh
+ create mode 100644 zig/kernels/cuda/moe_coupled_routing.cuh
+
+diff --git a/Dockerfile.fast b/Dockerfile.fast
+new file mode 100644
+index 0000000..dccf5d0
+--- /dev/null
++++ b/Dockerfile.fast
+@@ -0,0 +1,5 @@
++FROM tensorfold:source
++USER root
++COPY zig-out/native/bin/tensorfold-native /opt/tensorfold/native/bin/tensorfold-native
++COPY zig-out/native/lib /opt/tensorfold/native/lib
++USER ubuntu
+diff --git a/zig/kernels/cuda/headk4_shadow.cuh b/zig/kernels/cuda/headk4_shadow.cuh
+new file mode 100644
+index 0000000..8ad6cca
+--- /dev/null
++++ b/zig/kernels/cuda/headk4_shadow.cuh
+@@ -0,0 +1,160 @@
++// Copyright 2026 Robert Hattala / Random Llama Software, LLC
++// Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
++//
++// headk4_shadow.cuh
++// Margin-Bounded Target HeadK4 (4-bit affine gs=64 vocabulary shadow, >= 20 dB SQNR)
++// for ~248K vocabulary readout on sm_121a / sm_90a / sm_89:
++//   - headk4_gemv_bf16: computes approximate BF16 logits L_approx[M, V_local] from
++//     4-bit packed weights W4[V_local, K/8] (uint32) + scales[V_local, K/64] (half)
++//     + biases[V_local, K/64] (half) at 4x less DRAM bandwidth than BF16 (2x vs FP8G).
++//   - headk4_margin_check: single-pass top-1 & top-2 logit margin detector per row.
++//     Writes d_need_exact[r] = 1 iff (top1 - top2) < margin_thresh (or NaN/Inf),
++//     plus d_exact_count[0] atomic sum so only uncertain rows touch full lm_head.
++#pragma once
++
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <math.h>
++#include <stdint.h>
++
++namespace spark_headk4 {
++
++// Grid: (ceil(V_local / 4), M), Block: 128 (4 warps, 1 warp = 1 vocab row, K must be multiple of 64)
++extern "C" __global__ void __launch_bounds__(128) headk4_gemv_bf16(
++    const __nv_bfloat16* __restrict__ X,        // [M, K]
++    const uint32_t* __restrict__ W4,            // [V_local, K / 8] (8 nibbles per uint32)
++    const __half* __restrict__ SC,              // [V_local, K / 64]
++    const __half* __restrict__ BI,              // [V_local, K / 64]
++    __nv_bfloat16* __restrict__ OUT,            // [M, ld_out]
++    int V_local, int K, int x_ld, int out_ld
++) {
++    const int warp = threadIdx.x >> 5;
++    const int lane = threadIdx.x & 31;
++    const int v = static_cast<int>(blockIdx.x) * 4 + warp;
++    const int r = static_cast<int>(blockIdx.y);
++    if (v >= V_local) return;
++
++    const int n_groups = K >> 6; // K / 64
++    const __nv_bfloat16* xr = X + static_cast<size_t>(r) * x_ld;
++    const uint32_t* wr = W4 + static_cast<size_t>(v) * (K >> 3);
++    const __half* sr = SC + static_cast<size_t>(v) * n_groups;
++    const __half* br = BI + static_cast<size_t>(v) * n_groups;
++
++    float acc = 0.0f;
++    // Each lane handles 2 elements per 64-element group (32 lanes * 2 = 64)
++    // Wait: 8 nibbles per uint32 => 4 lanes share 1 uint32? Better: each lane reads 1 uint32 = 8 elements!
++    // 8 lanes = 1 group of 64 elements => 4 groups processed in parallel across 32 lanes!
++    const int g_in_warp = lane >> 3;        // 0..3
++    const int w_in_grp = lane & 7;          // 0..7 (each uint32 = 8 consecutive weights)
++    for (int g0 = 0; g0 < n_groups; g0 += 4) {
++        const int g = g0 + g_in_warp;
++        if (g < n_groups) {
++            const float sc = __half2float(sr[g]);
++            const float bi = __half2float(br[g]);
++            const uint32_t packed = wr[g * 8 + w_in_grp];
++            const int k_base = (g << 6) + (w_in_grp << 3);
++            const uint4 x4 = *reinterpret_cast<const uint4*>(xr + k_base);
++            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x4);
++            float local = 0.0f;
++            float xsum = 0.0f;
++#pragma unroll
++            for (int p = 0; p < 4; ++p) {
++                const float2 xf = __bfloat1622float2(x2[p]);
++                const float q0 = static_cast<float>((packed >> (p * 8)) & 0xFu);
++                const float q1 = static_cast<float>((packed >> (p * 8 + 4)) & 0xFu);
++                local = fmaf(q0, xf.x, local);
++                local = fmaf(q1, xf.y, local);
++                xsum += xf.x + xf.y;
++            }
++            acc = fmaf(sc, local, fmaf(bi, xsum, acc));
++        }
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        acc += __shfl_xor_sync(0xffffffffu, acc, off);
++    }
++    if (lane == 0) {
++        OUT[static_cast<size_t>(r) * out_ld + v] = __float2bfloat16_rn(acc);
++    }
++}
++
++// Grid: (M,), Block: 256. Computes top1, top2, and checks (top1 - top2) < margin_thresh.
++extern "C" __global__ void __launch_bounds__(256) headk4_margin_check(
++    const __nv_bfloat16* __restrict__ L,        // [M, ld]
++    int V, int ld, float margin_thresh,
++    int* __restrict__ d_top1_id,                // [M]
++    float* __restrict__ d_margin,               // [M]
++    uint8_t* __restrict__ d_need_exact,         // [M]
++    int* __restrict__ d_exact_count             // [1] (must be zeroed before launch or set by row 0)
++) {
++    const int r = blockIdx.x;
++    const int tid = threadIdx.x;
++    const __nv_bfloat16* row = L + static_cast<size_t>(r) * ld;
++
++    float t1 = -1e30f, t2 = -1e30f;
++    int id1 = -1;
++    for (int i = tid; i < V; i += 256) {
++        const float v = __bfloat162float(row[i]);
++        if (v > t1) {
++            t2 = t1;
++            t1 = v;
++            id1 = i;
++        } else if (v > t2) {
++            t2 = v;
++        }
++    }
++
++    __shared__ float s_t1[8];
++    __shared__ float s_t2[8];
++    __shared__ int s_id1[8];
++
++    // Warp reduce top-2
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const float ot1 = __shfl_xor_sync(0xffffffffu, t1, off);
++        const float ot2 = __shfl_xor_sync(0xffffffffu, t2, off);
++        const int oid1 = __shfl_xor_sync(0xffffffffu, id1, off);
++        if (oid1 == id1) {
++            t2 = fmaxf(t2, ot2);
++        } else if (ot1 > t1 || (ot1 == t1 && oid1 < id1)) {
++            t2 = fmaxf(t1, ot2);
++            t1 = ot1;
++            id1 = oid1;
++        } else {
++            t2 = fmaxf(t2, ot1);
++        }
++    }
++    const int wid = tid >> 5;
++    const int lane = tid & 31;
++    if (lane == 0) {
++        s_t1[wid] = t1;
++        s_t2[wid] = t2;
++        s_id1[wid] = id1;
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        float bt1 = -1e30f, bt2 = -1e30f;
++        int bid1 = -1;
++        for (int w = 0; w < 8; ++w) {
++            const float wt1 = s_t1[w], wt2 = s_t2[w];
++            const int wid1 = s_id1[w];
++            if (wt1 > bt1 || (wt1 == bt1 && wid1 < bid1)) {
++                bt2 = fmaxf(bt1, wt2);
++                bt1 = wt1;
++                bid1 = wid1;
++            } else {
++                bt2 = fmaxf(bt2, wt1);
++            }
++        }
++        const float margin = bt1 - bt2;
++        const uint8_t need = (isnan(margin) || margin < margin_thresh) ? 1u : 0u;
++        d_top1_id[r] = bid1;
++        d_margin[r] = margin;
++        d_need_exact[r] = need;
++        if (need && d_exact_count != nullptr) atomicAdd(d_exact_count, 1);
++    }
++}
++
++}  // namespace spark_headk4
+diff --git a/zig/kernels/cuda/moe_coupled_routing.cuh b/zig/kernels/cuda/moe_coupled_routing.cuh
+new file mode 100644
+index 0000000..cf49043
+--- /dev/null
++++ b/zig/kernels/cuda/moe_coupled_routing.cuh
+@@ -0,0 +1,371 @@
++// Copyright 2026 Robert Hattala / Random Llama Software, LLC
++// Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
++//
++// moe_coupled_routing.cuh
++// Model-agnostic, CUDA-Graph-safe sm_121a / sm_90a / sm_89 coupled MoE routing
++// header supporting:
++//   - DeepSeek-V4.1-Flash  <384, 6>
++//   - GLM-5.3-Flash        <288, 8>
++//   - Cyber-Frost-35B / Qwen4-35B-A3B  <256, 8>
++//
++// Primitives:
++//   1. Two-Pass Free-Ride Coalesced Top-K (template <int NUM_EXPERTS, int TOP_K>):
++//      - Pass 1 constructs a NUM_EXPERTS-wide mandatory bitmap s_mand[NUM_EXPERTS]
++//        across all alive rows R <= 32 using per-stream Anchor masks (anchor_mask).
++//      - Pass 1.5 (Margin Guard): ensures each alive row retains >= margin_guard
++//        fraction of its routing mass (default 0.85) inside s_mand.
++//      - Pass 2 keeps every weak tail slot colliding with s_mand[eid] == 1 at
++//        ZERO extra DRAM cost ("Free-Ride") with unscaled weight (a = 1.0), and
++//        drops unshared weak tails via native (pick = -1, wts = 0.0f).
++//   2. Zero-Sync Mid-Stack Speculative Survival Probe (IG-DREM):
++//      - Computes per-row router entropy (softmax or sigmoid), top-1 prob,
++//        top-1/top-2 gap, hidden-state RMS, and relative drift from anchor,
++//        writing a prefix-monotonic device alive_mask (0 cudaStreamSynchronize).
++#pragma once
++
++#include <cuda_bf16.h>
++#include <cuda_runtime.h>
++#include <math.h>
++#include <stdint.h>
++
++namespace spark_moe {
++
++template <int NUM_EXPERTS, int TOP_K>
++__device__ __forceinline__ void coupled_free_ride_body(
++    int32_t* __restrict__ pick,                   // [R, slots] routed expert IDs (0..NUM_EXPERTS-1 -> -1)
++    float* __restrict__ wts,                      // [R, slots] router weights (unscaled a = 1.0 on kept)
++    const uint32_t* __restrict__ d_alive_mask,    // nullable; [1] mid-stack survival bitmask
++    uint64_t anchor_mask,                         // bitmask of Step-0 Anchor rows across active streams
++    int R, int slots,
++    int do_igdrem,                                // 1 on layers >= cut_layer when survival mask active
++    int coalesce_mode,                            // 0=off, 1=Free-Ride Coal (active on R > 1, R <= 32)
++    float tau_r0,                                 // normalized weight floor for Anchor rows
++    float tau_spec,                               // normalized weight floor for Speculative rows
++    int anchor_min,                               // mandatory top-m for Anchor rows (e.g. 6 or 5 for K=8)
++    int spec_min,                                 // mandatory top-m for Speculative rows
++    float margin_guard,                           // min retained weight mass fraction per row (e.g. 0.85f; 0=off)
++    unsigned long long* __restrict__ d_stats      // nullable; [3]: [0]=calls, [1]=orig_unique, [2]=kept_unique
++) {
++    static_assert(NUM_EXPERTS > 0 && NUM_EXPERTS <= 512, "NUM_EXPERTS must be in (0, 512]");
++    static_assert(TOP_K > 0 && TOP_K <= 16, "TOP_K must be in (0, 16]");
++
++    // Compact 16-byte aligned shared memory (256-byte s_mand for NUM_EXPERTS=256, 0 B spills).
++    __shared__ __align__(16) uint8_t s_mand[NUM_EXPERTS];
++    __shared__ __align__(16) uint8_t s_orig[NUM_EXPERTS];
++    __shared__ __align__(16) float s_row_sum[64];
++    __shared__ __align__(16) float s_row_w[64][TOP_K];
++    __shared__ __align__(16) int32_t s_row_e[64][TOP_K];
++    __shared__ __align__(16) int32_t s_row_rank[64][TOP_K];
++    __shared__ __align__(16) int32_t s_red_o[8];
++    __shared__ __align__(16) int32_t s_red_k[8];
++    __shared__ __align__(16) uint32_t s_mask;
++
++    const int tid = threadIdx.x;
++    const bool do_coal = (coalesce_mode > 0 && R >= 2 && R <= 32);
++
++    if (tid == 0) {
++        uint32_t m = 0xFFFFFFFFu;
++        if (do_igdrem && d_alive_mask != nullptr) {
++            m = (*d_alive_mask) | static_cast<uint32_t>(anchor_mask & 0xFFFFFFFFULL) | 1u;
++        }
++        s_mask = m;
++    }
++
++    if (do_coal) {
++        for (int e = tid; e < NUM_EXPERTS; e += 256) {
++            s_mand[e] = 0u;
++            s_orig[e] = 0u;
++        }
++        for (int r = tid; r < R && r < 64; r += 256) {
++            float rsum = 0.0f;
++#pragma unroll
++            for (int k = 0; k < TOP_K; ++k) {
++                const int pos = r * slots + k;
++                const float wk = wts[pos];
++                const int eid = pick[pos];
++                s_row_w[r][k] = wk;
++                s_row_e[r][k] = eid;
++                if (wk > 0.0f) rsum += wk;
++            }
++            s_row_sum[r] = (rsum > 1e-8f) ? rsum : 1.0f;
++#pragma unroll
++            for (int k = 0; k < TOP_K; ++k) {
++                const float wk = s_row_w[r][k];
++                int rk = 0;
++#pragma unroll
++                for (int j = 0; j < TOP_K; ++j) {
++                    const float wj = s_row_w[r][j];
++                    if (wj > wk || (wj == wk && j < k)) ++rk;
++                }
++                s_row_rank[r][k] = rk;
++            }
++        }
++    }
++    __syncthreads();
++
++    const uint32_t alive_mask = s_mask;
++    const uint64_t amask = anchor_mask | 1ULL;
++    const int total = R * TOP_K;
++
++    // Pass 1: IG-DREM dead-row masking + mandatory expert bitmap s_mand[NUM_EXPERTS].
++    for (int idx = tid; idx < total; idx += 256) {
++        const int r = idx / TOP_K;
++        const int k = idx - r * TOP_K;
++        const int pos = r * slots + k;
++        const bool alive = (r >= 32) ? true : ((alive_mask & (1u << r)) != 0u);
++        if (!alive) {
++            pick[pos] = -1;
++            wts[pos] = 0.0f;
++        } else if (do_coal) {
++            const int eid = s_row_e[r][k];
++            if (eid >= 0 && eid < NUM_EXPERTS) {
++                s_orig[eid] = 1u;
++                const float w_norm = s_row_w[r][k] / s_row_sum[r];
++                const int rk = s_row_rank[r][k];
++                const bool is_anchor = (r < 64) ? (((amask >> r) & 1ULL) != 0ULL) : (r == 0);
++                const bool mand = is_anchor
++                    ? (rk < anchor_min || w_norm >= tau_r0)
++                    : (rk < spec_min || w_norm >= tau_spec);
++                if (mand) {
++                    s_mand[eid] = 1u;
++                }
++            }
++        }
++    }
++    __syncthreads();
++
++    // Pass 1.5 (Margin Guard): promote highest-ranked optional slots if retained mass < margin_guard.
++    if (do_coal && margin_guard > 0.0f) {
++        for (int r = tid; r < R && r < 64; r += 256) {
++            const bool alive = (r >= 32) ? true : ((alive_mask & (1u << r)) != 0u);
++            if (!alive) continue;
++            float kept_mass = 0.0f;
++            const float inv_sum = 1.0f / s_row_sum[r];
++#pragma unroll
++            for (int k = 0; k < TOP_K; ++k) {
++                const int eid = s_row_e[r][k];
++                if (eid >= 0 && eid < NUM_EXPERTS && s_mand[eid] != 0u) {
++                    kept_mass += s_row_w[r][k] * inv_sum;
++                }
++            }
++            if (kept_mass < margin_guard) {
++                for (int want_rk = 0; want_rk < TOP_K && kept_mass < margin_guard; ++want_rk) {
++#pragma unroll
++                    for (int k = 0; k < TOP_K; ++k) {
++                        if (s_row_rank[r][k] == want_rk) {
++                            const int eid = s_row_e[r][k];
++                            if (eid >= 0 && eid < NUM_EXPERTS && s_mand[eid] == 0u) {
++                                s_mand[eid] = 1u;
++                                kept_mass += s_row_w[r][k] * inv_sum;
++                            }
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++        __syncthreads();
++    }
++
++    // Pass 2: Free-Ride Coalescing (unscaled a = 1.0 for kept slots, pick = -1 / wts = 0.0f for dropped).
++    if (do_coal) {
++        for (int idx = tid; idx < total; idx += 256) {
++            const int r = idx / TOP_K;
++            const int k = idx - r * TOP_K;
++            const int pos = r * slots + k;
++            const bool alive = (r >= 32) ? true : ((alive_mask & (1u << r)) != 0u);
++            if (!alive) continue;
++            const int eid = s_row_e[r][k];
++            if (eid >= 0 && eid < NUM_EXPERTS && s_mand[eid] == 0u) {
++                pick[pos] = -1;
++                wts[pos] = 0.0f;
++            }
++        }
++    }
++
++    // Optional zero-sync atomic telemetry counter.
++    if (do_coal && d_stats != nullptr) {
++        int lo = 0, lk = 0;
++        for (int e = tid; e < NUM_EXPERTS; e += 256) {
++            lo += static_cast<int>(s_orig[e]);
++            lk += static_cast<int>(s_mand[e]);
++        }
++        for (int off = 16; off > 0; off >>= 1) {
++            lo += __shfl_down_sync(0xFFFFFFFFu, lo, off);
++            lk += __shfl_down_sync(0xFFFFFFFFu, lk, off);
++        }
++        const int wid = tid >> 5;
++        const int lane = tid & 31;
++        if (lane == 0) {
++            s_red_o[wid] = lo;
++            s_red_k[wid] = lk;
++        }
++        __syncthreads();
++        if (wid == 0) {
++            int vo = (lane < 8) ? s_red_o[lane] : 0;
++            int vk = (lane < 8) ? s_red_k[lane] : 0;
++            for (int off = 4; off > 0; off >>= 1) {
++                vo += __shfl_down_sync(0xFFFFFFFFu, vo, off);
++                vk += __shfl_down_sync(0xFFFFFFFFu, vk, off);
++            }
++            if (lane == 0) {
++                atomicAdd(&d_stats[0], 1ULL);
++                atomicAdd(&d_stats[1], static_cast<unsigned long long>(vo));
++                atomicAdd(&d_stats[2], static_cast<unsigned long long>(vk));
++            }
++        }
++    }
++}
++
++// Lightweight zero-sync linear/entropy survival probe at mid-stack layer (e.g. L15-L16).
++// use_softmax = 1 for Qwen4/Cyber-Frost-35B softmax routers; 0 for GLM-5.3 sigmoid routers.
++template <int NUM_EXPERTS, bool USE_SOFTMAX>
++__device__ __forceinline__ void igdrem_router_survival_body(
++    const float* __restrict__ router_logits,      // [R, logits_stride] fp32 router logits at cut layer
++    const __nv_bfloat16* __restrict__ h_normed,   // [R, D] bf16 hidden state at cut layer
++    const float* __restrict__ probe_w,            // [8] [bias, ent, max_p, gap, h_rms, pos_idx, rel_ent, rel_rms]
++    uint64_t anchor_mask,                         // bitmask of Step-0 Anchor rows
++    float tau,                                    // survival probability cutoff
++    int R, int D, int h_stride, int logits_stride,
++    float* __restrict__ out_probs,                // nullable; [R]
++    uint32_t* __restrict__ out_alive_mask         // [1] device alive bitmask
++) {
++    __shared__ __align__(16) float s_ent[32];
++    __shared__ __align__(16) float s_maxp[32];
++    __shared__ __align__(16) float s_gap[32];
++    __shared__ __align__(16) float s_rms[32];
++
++    const int tid = threadIdx.x;
++    const int lim_r = (R < 32) ? R : 32;
++
++    for (int r = tid; r < lim_r; r += 256) {
++        const float* lg = router_logits + static_cast<size_t>(r) * logits_stride;
++        float top1 = -1e30f, top2 = -1e30f;
++        float psum = 0.0f;
++        float lmax = -1e30f;
++        if (USE_SOFTMAX) {
++            for (int e = 0; e < NUM_EXPERTS; ++e) {
++                const float v = lg[e];
++                if (v > lmax) lmax = v;
++            }
++        }
++        for (int e = 0; e < NUM_EXPERTS; ++e) {
++            const float p = USE_SOFTMAX ? __expf(lg[e] - lmax) : (1.0f / (1.0f + __expf(-lg[e])));
++            psum += p;
++            if (p > top1) { top2 = top1; top1 = p; }
++            else if (p > top2) { top2 = p; }
++        }
++        const float inv_p = 1.0f / (psum + 1e-8f);
++        float ent = 0.0f;
++        for (int e = 0; e < NUM_EXPERTS; ++e) {
++            const float p = (USE_SOFTMAX ? __expf(lg[e] - lmax) : (1.0f / (1.0f + __expf(-lg[e])))) * inv_p;
++            if (p > 1e-7f) ent -= p * __logf(p);
++        }
++        s_ent[r] = ent;
++        s_maxp[r] = top1 * inv_p;
++        s_gap[r] = (top1 - top2) * inv_p;
++
++        const __nv_bfloat16* hr = h_normed + static_cast<size_t>(r) * h_stride;
++        float sq = 0.0f;
++        for (int d = 0; d < D; d += 8) {
++            const float v = __bfloat162float(hr[d]);
++            sq = fmaf(v, v, sq);
++        }
++        s_rms[r] = sqrtf(sq / static_cast<float>(D / 8) + 1e-6f);
++    }
++    __syncthreads();
++
++    if (tid == 0) {
++        const uint64_t amask = anchor_mask | 1ULL;
++        uint32_t mask = static_cast<uint32_t>(amask & 0xFFFFFFFFULL);
++        int cur_anchor = 0;
++        bool chain_alive = true;
++        for (int r = 0; r < lim_r; ++r) {
++            const bool is_anchor = (((amask >> r) & 1ULL) != 0ULL);
++            if (is_anchor) {
++                cur_anchor = r;
++                chain_alive = true;
++                mask |= (1u << r);
++                if (out_probs != nullptr) out_probs[r] = 1.0f;
++                continue;
++            }
++            const float pos_rel = static_cast<float>(r - cur_anchor);
++            const float z = probe_w[0]
++                + probe_w[1] * s_ent[r]
++                + probe_w[2] * s_maxp[r]
++                + probe_w[3] * s_gap[r]
++                + probe_w[4] * s_rms[r]
++                + probe_w[5] * pos_rel
++                + probe_w[6] * (s_ent[r] - s_ent[cur_anchor])
++                + probe_w[7] * (s_rms[r] - s_rms[cur_anchor]);
++            const float prob = 1.0f / (1.0f + __expf(-z));
++            if (out_probs != nullptr) out_probs[r] = prob;
++            if (chain_alive && prob >= tau) {
++                mask |= (1u << r);
++            } else {
++                chain_alive = false;
++            }
++        }
++        *out_alive_mask = mask;
++    }
++}
++
++}  // namespace spark_moe
++
++// Explicit C-linkage instantiations for all three model families:
++//   - Cyber-Frost-35B / Qwen4-35B-A3B <256, 8>
++//   - GLM-5.3-Flash                   <288, 8>
++//   - DeepSeek-V4.1-Flash             <384, 6>
++extern "C" __global__ void __launch_bounds__(256) cyberfrost_coupled_free_ride_kernel(
++    int32_t* __restrict__ pick, float* __restrict__ wts,
++    const uint32_t* __restrict__ d_alive_mask, uint64_t anchor_mask,
++    int R, int slots, int do_igdrem, int coalesce_mode,
++    float tau_r0, float tau_spec, int anchor_min, int spec_min, float margin_guard,
++    unsigned long long* __restrict__ d_stats
++) {
++    spark_moe::coupled_free_ride_body<256, 8>(
++        pick, wts, d_alive_mask, anchor_mask, R, slots,
++        do_igdrem, coalesce_mode, tau_r0, tau_spec, anchor_min, spec_min, margin_guard, d_stats);
++}
++
++extern "C" __global__ void __launch_bounds__(256) glm53_coupled_free_ride_kernel(
++    int32_t* __restrict__ pick, float* __restrict__ wts,
++    const uint32_t* __restrict__ d_alive_mask, uint64_t anchor_mask,
++    int R, int slots, int do_igdrem, int coalesce_mode,
++    float tau_r0, float tau_spec, int anchor_min, int spec_min, float margin_guard,
++    unsigned long long* __restrict__ d_stats
++) {
++    spark_moe::coupled_free_ride_body<288, 8>(
++        pick, wts, d_alive_mask, anchor_mask, R, slots,
++        do_igdrem, coalesce_mode, tau_r0, tau_spec, anchor_min, spec_min, margin_guard, d_stats);
++}
++
++extern "C" __global__ void __launch_bounds__(256) dsv41_coupled_free_ride_kernel(
++    int32_t* __restrict__ pick, float* __restrict__ wts,
++    const uint32_t* __restrict__ d_alive_mask, uint64_t anchor_mask,
++    int R, int slots, int do_igdrem, int coalesce_mode,
++    float tau_r0, float tau_spec, int anchor_min, int spec_min, float margin_guard,
++    unsigned long long* __restrict__ d_stats
++) {
++    spark_moe::coupled_free_ride_body<384, 6>(
++        pick, wts, d_alive_mask, anchor_mask, R, slots,
++        do_igdrem, coalesce_mode, tau_r0, tau_spec, anchor_min, spec_min, margin_guard, d_stats);
++}
++
++extern "C" __global__ void __launch_bounds__(256) cyberfrost_igdrem_survival_kernel(
++    const float* __restrict__ router_logits, const __nv_bfloat16* __restrict__ h_normed,
++    const float* __restrict__ probe_w, uint64_t anchor_mask, float tau,
++    int R, int D, int h_stride, int logits_stride, float* __restrict__ out_probs, uint32_t* __restrict__ out_alive_mask
++) {
++    spark_moe::igdrem_router_survival_body<256, true>(
++        router_logits, h_normed, probe_w, anchor_mask, tau, R, D, h_stride, logits_stride, out_probs, out_alive_mask);
++}
++
++extern "C" __global__ void __launch_bounds__(256) glm53_igdrem_survival_kernel(
++    const float* __restrict__ router_logits, const __nv_bfloat16* __restrict__ h_normed,
++    const float* __restrict__ probe_w, uint64_t anchor_mask, float tau,
++    int R, int D, int h_stride, int logits_stride, float* __restrict__ out_probs, uint32_t* __restrict__ out_alive_mask
++) {
++    spark_moe::igdrem_router_survival_body<288, false>(
++        router_logits, h_normed, probe_w, anchor_mask, tau, R, D, h_stride, logits_stride, out_probs, out_alive_mask);
++}
+diff --git a/zig/kernels/cuda/route_rows.cu b/zig/kernels/cuda/route_rows.cu
+index 7e4487f..f0bdf17 100644
+--- a/zig/kernels/cuda/route_rows.cu
++++ b/zig/kernels/cuda/route_rows.cu
+@@ -459,3 +459,81 @@ extern "C" __global__ void __launch_bounds__(1024) tf_route_topk_plan_ep_clear(
+     __syncthreads();
+     qmm_frag::grid_launch();
+ }
++
++
++// ============================================================================
++// BeastLlama-Lab Primitives (R2 HotBP + 18x BF16 AR, R4 Coal256, R5 IG-DREM, R6 HeadK4)
++// ============================================================================
++#include "moe_coupled_routing.cuh"
++#include "headk4_shadow.cuh"
++
++extern "C" __global__ void __launch_bounds__(256) tf_hotbp_split_picks(
++    const int* __restrict__ picks,
++    const int* __restrict__ hot_lut,
++    int* __restrict__ picks_hot,
++    int* __restrict__ picks_cold,
++    int pairs
++) {
++    const int i = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
++    if (i >= pairs) return;
++    const int e = picks[i];
++    const int h = (e >= 0 && e < 256) ? hot_lut[e] : -1;
++    picks_hot[i] = h;
++    picks_cold[i] = (h >= 0) ? -1 : e;
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_weighted_y_to_bf16(
++    const float* __restrict__ y,
++    const float* __restrict__ wts,
++    __nv_bfloat16* __restrict__ out,
++    int n, int slots, int dims
++) {
++    const int r = static_cast<int>(blockIdx.y);
++    const int d = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
++    if (r >= n || d >= dims) return;
++    const float* wr = wts + static_cast<size_t>(r) * slots;
++    const float* yr = y + static_cast<size_t>(r) * slots * dims + d;
++    float acc = 0.0f;
++    for (int s = 0; s < slots; ++s) {
++        acc = fmaf(wr[s], yr[static_cast<size_t>(s) * dims], acc);
++    }
++    out[static_cast<size_t>(r) * dims + d] = __float2bfloat16_rn(acc);
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_cyberfrost_coupled_free_ride(
++    int32_t* __restrict__ pick,
++    float* __restrict__ wts,
++    const uint32_t* __restrict__ d_alive_mask,
++    unsigned long long anchor_mask,
++    int R, int slots,
++    int do_igdrem,
++    int coalesce_mode,
++    float tau_r0,
++    float tau_spec,
++    int anchor_min,
++    int spec_min,
++    float margin_guard,
++    unsigned long long* __restrict__ d_stats
++) {
++    spark_moe::coupled_free_ride_body<256, 8>(
++        pick, wts, d_alive_mask, static_cast<uint64_t>(anchor_mask),
++        R, slots, do_igdrem, coalesce_mode, tau_r0, tau_spec,
++        anchor_min, spec_min, margin_guard, d_stats
++    );
++}
++
++extern "C" __global__ void __launch_bounds__(256) tf_cyberfrost_igdrem_survival(
++    const float* __restrict__ router_logits,
++    const __nv_bfloat16* __restrict__ h_normed,
++    const float* __restrict__ probe_w,
++    unsigned long long anchor_mask,
++    float tau,
++    int R, int D, int h_stride, int logits_stride,
++    float* __restrict__ out_probs,
++    uint32_t* __restrict__ out_alive_mask
++) {
++    spark_moe::igdrem_router_survival_body<256, true>(
++        router_logits, h_normed, probe_w, static_cast<uint64_t>(anchor_mask),
++        tau, R, D, h_stride, logits_stride, out_probs, out_alive_mask
++    );
++}
+diff --git a/zig/src/cuda/route_rows.zig b/zig/src/cuda/route_rows.zig
+index 17901b9..02e16cc 100644
+--- a/zig/src/cuda/route_rows.zig
++++ b/zig/src/cuda/route_rows.zig
+@@ -35,6 +35,12 @@ pub const RouteRows = struct {
+     topk_256_fn: ?Function = null,
+     topk_256_quant_clear_fn: ?Function = null,
+     topk_plan_ep_clear_fn: ?Function = null,
++    hotbp_split_fn: ?Function = null,
++    weighted_y_bf16_fn: ?Function = null,
++    coal256_fn: ?Function = null,
++    igdrem_fn: ?Function = null,
++    headk4_gemv_fn: ?Function = null,
++    headk4_margin_fn: ?Function = null,
+     pdl: bool = false,
+     clusters: bool = false,
+     sms: usize = 0,
+@@ -58,6 +64,12 @@ pub const RouteRows = struct {
+             .topk_256_fn = mod.function("tf_route_topk_256") catch null,
+             .topk_256_quant_clear_fn = mod.function("tf_route_topk_256_quant_clear") catch null,
+             .topk_plan_ep_clear_fn = mod.function("tf_route_topk_plan_ep_clear") catch null,
++            .hotbp_split_fn = mod.function("tf_hotbp_split_picks") catch null,
++            .weighted_y_bf16_fn = mod.function("tf_weighted_y_to_bf16") catch null,
++            .coal256_fn = mod.function("tf_cyberfrost_coupled_free_ride") catch null,
++            .igdrem_fn = mod.function("tf_cyberfrost_igdrem_survival") catch null,
++            .headk4_gemv_fn = mod.function("headk4_gemv_bf16") catch null,
++            .headk4_margin_fn = mod.function("headk4_margin_check") catch null,
+             .pdl = (cap / 10) >= 12,
+             .clusters = cap >= 90,
+             .sms = @intCast(@max(sms, 0)),
+@@ -223,6 +235,128 @@ pub const RouteRows = struct {
+         try launch_.launch(f, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024 }, .pdl = g.pdl }, s, &a);
+         return true;
+     }
++
++    pub fn hotbpSplit(g: *const RouteRows, s: Stream, picks: u64, hot_lut: u64, picks_hot: u64, picks_cold: u64, pairs: usize) !void {
++        const f = g.hotbp_split_fn orelse return error.MissingKernel;
++        if (pairs == 0) return;
++        var a: launch_.Args = .{};
++        a.add(picks);
++        a.add(hot_lut);
++        a.add(picks_hot);
++        a.add(picks_cold);
++        a.add(@as(i32, @intCast(pairs)));
++        try launch_.launch(f, .{ .grid = .{ .x = @intCast((pairs + 255) / 256), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++    }
++
++    pub fn weightedYToBf16(g: *const RouteRows, s: Stream, y: u64, wts: u64, out: u64, n: usize, slots: usize, dims: usize) !void {
++        const f = g.weighted_y_bf16_fn orelse return error.MissingKernel;
++        if (n == 0) return;
++        var a: launch_.Args = .{};
++        a.add(y);
++        a.add(wts);
++        a.add(out);
++        a.add(@as(i32, @intCast(n)));
++        a.add(@as(i32, @intCast(slots)));
++        a.add(@as(i32, @intCast(dims)));
++        try launch_.launch(f, .{ .grid = .{ .x = @intCast((dims + 255) / 256), .y = @intCast(n), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++    }
++
++    pub fn coupledFreeRide(
++        g: *const RouteRows,
++        s: Stream,
++        picks: u64,
++        wts: u64,
++        alive_mask: u64,
++        anchor_mask: u64,
++        rows: usize,
++        slots: usize,
++        do_igdrem: bool,
++        coalesce_mode: i32,
++        anchor_min: usize,
++        spec_min: usize,
++        margin_guard: f32,
++    ) !void {
++        const f = g.coal256_fn orelse return error.MissingKernel;
++        if (rows == 0) return;
++        var a: launch_.Args = .{};
++        a.add(picks);
++        a.add(wts);
++        a.add(alive_mask);
++        a.add(anchor_mask);
++        a.add(@as(i32, @intCast(rows)));
++        a.add(@as(i32, @intCast(slots)));
++        a.add(@as(i32, if (do_igdrem) 1 else 0));
++        a.add(coalesce_mode);
++        a.add(@as(f32, 0.0));
++        a.add(@as(f32, 0.0));
++        a.add(@as(i32, @intCast(anchor_min)));
++        a.add(@as(i32, @intCast(spec_min)));
++        a.add(margin_guard);
++        a.add(@as(u64, 0));
++        try launch_.launch(f, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++    }
++
++    pub fn igdremSurvival(
++        g: *const RouteRows,
++        s: Stream,
++        router_logits: u64,
++        h_normed: u64,
++        probe_w: u64,
++        anchor_mask: u64,
++        tau: f32,
++        rows: usize,
++        dims: usize,
++        h_stride: usize,
++        logits_stride: usize,
++        out_alive_mask: u64,
++    ) !void {
++        const f = g.igdrem_fn orelse return error.MissingKernel;
++        if (rows == 0) return;
++        var a: launch_.Args = .{};
++        a.add(router_logits);
++        a.add(h_normed);
++        a.add(probe_w);
++        a.add(anchor_mask);
++        a.add(tau);
++        a.add(@as(i32, @intCast(rows)));
++        a.add(@as(i32, @intCast(dims)));
++        a.add(@as(i32, @intCast(h_stride)));
++        a.add(@as(i32, @intCast(logits_stride)));
++        a.add(@as(u64, 0));
++        a.add(out_alive_mask);
++        try launch_.launch(f, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++    }
++
++    pub fn headk4Gemv(g: *const RouteRows, s: Stream, x: u64, w4: u64, sc: u64, bi: u64, out: u64, rows: usize, v_local: usize, k: usize) !void {
++        const f = g.headk4_gemv_fn orelse return error.MissingKernel;
++        if (rows == 0 or v_local == 0) return;
++        var a: launch_.Args = .{};
++        a.add(x);
++        a.add(w4);
++        a.add(sc);
++        a.add(bi);
++        a.add(out);
++        a.add(@as(i32, @intCast(v_local)));
++        a.add(@as(i32, @intCast(k)));
++        a.add(@as(i32, @intCast(k)));
++        a.add(@as(i32, @intCast(v_local)));
++        try launch_.launch(f, .{ .grid = .{ .x = @intCast((v_local + 3) / 4), .y = @intCast(rows), .z = 1 }, .block = .{ .x = 128 } }, s, &a);
++    }
++
++    pub fn headk4MarginCheck(g: *const RouteRows, s: Stream, logits: u64, rows: usize, v: usize, margin_thresh: f32, top1_id: u64, margin_out: u64, need_exact: u64, exact_count: u64) !void {
++        const f = g.headk4_margin_fn orelse return error.MissingKernel;
++        if (rows == 0) return;
++        var a: launch_.Args = .{};
++        a.add(logits);
++        a.add(@as(i32, @intCast(v)));
++        a.add(@as(i32, @intCast(v)));
++        a.add(margin_thresh);
++        a.add(top1_id);
++        a.add(margin_out);
++        a.add(need_exact);
++        a.add(exact_count);
++        try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
++    }
+ };
+ 
+ test "the top-k scratch holds a 512-expert router's ten picks" {
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index d35c753..57d36cb 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -338,6 +338,10 @@ pub const Scratch = struct {
+     router_l: u64 = 0,
+     picks: u64 = 0,
+     picks_ep: u64 = 0, // the rank's own experts' picks (cuda_moe_native.zig) at --tp
++    picks_hot: u64 = 0, // HotBP Dual-Plane hot FP8G compact picks
++    igdrem_mask: u64 = 0, // Zero-sync IG-DREM device alive bitmask [4B]
++    igdrem_probe_w: u64 = 0, // IG-DREM 8-float probe weights [32B]
++    headk4_meta: u64 = 0, // HeadK4 top1/margin/need_exact/exact_count scratch [4KB]
+     wts: u64 = 0,
+     members: u64 = 0,
+     items: u64 = 0,
+@@ -522,6 +526,10 @@ pub const Scratch = struct {
+         s.router_l = try s.add(gpa, d, cap * (experts_n + 1) * 4);
+         s.picks = try s.add(gpa, d, pairs * 4);
+         s.picks_ep = try s.add(gpa, d, pairs * 4);
++        s.picks_hot = try s.add(gpa, d, pairs * 4);
++        s.igdrem_mask = try s.add(gpa, d, 64);
++        s.igdrem_probe_w = try s.add(gpa, d, 64);
++        s.headk4_meta = try s.add(gpa, d, 4096);
+         s.wts = try s.add(gpa, d, pairs * 4);
+         s.members = try s.add(gpa, d, pairs * 4);
+         s.items = try s.add(gpa, d, items * 3 * 4);
+diff --git a/zig/src/families/flashnext/cuda_fp8_experts_load.zig b/zig/src/families/flashnext/cuda_fp8_experts_load.zig
+index 9238353..f8e37de 100644
+--- a/zig/src/families/flashnext/cuda_fp8_experts_load.zig
++++ b/zig/src/families/flashnext/cuda_fp8_experts_load.zig
+@@ -57,6 +57,36 @@ pub fn load(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix:
+     return .{ .up = up, .down = down, .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = own.count, .first = own.first, .format = .fp8g };
+ }
+ 
++/// Load an arbitrary subset of expert indices (`expert_ids`) packed into compact slots 0..expert_ids.len-1 (for HotBP Dual-Plane).
++pub fn loadSubset(a: std.mem.Allocator, d: *const cuda.Driver, store: anytype, prefix: []const u8, expert_ids: []const usize, dims: usize, width: usize) !experts.Owned {
++    const one = try Shape.of(dims, width);
++    if (expert_ids.len == 0) return error.UnexpectedTensor;
++    const up_total = std.math.mul(usize, expert_ids.len, one.up * 4) catch return error.UnexpectedTensor;
++    const down_total = std.math.mul(usize, expert_ids.len, one.down * 4) catch return error.UnexpectedTensor;
++    var up = try cuda.DeviceBuffer.alloc(d, up_total);
++    errdefer up.free();
++    var down = try cuda.DeviceBuffer.alloc(d, down_total);
++    errdefer down.free();
++    const up_scale = try a.alloc(f32, expert_ids.len * one.up_scale);
++    defer a.free(up_scale);
++    const down_scale = try a.alloc(f32, expert_ids.len * one.down_scale);
++    defer a.free(down_scale);
++    const up_words = try a.alloc(u32, one.up);
++    defer a.free(up_words);
++    const down_words = try a.alloc(u32, one.down);
++    defer a.free(down_words);
++    for (expert_ids, 0..) |eid, i| {
++        const at: Expert = .{ .up = up_words, .down = down_words, .up_scale = up_scale[i * one.up_scale ..][0..one.up_scale], .down_scale = down_scale[i * one.down_scale ..][0..one.down_scale] };
++        try packExpert(a, store, prefix, eid, dims, width, at);
++        up.upload(i * one.up * 4, std.mem.sliceAsBytes(up_words)) catch |e| return drained(d, e);
++        down.upload(i * one.down * 4, std.mem.sliceAsBytes(down_words)) catch |e| return drained(d, e);
++    }
++    var us = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(up_scale));
++    errdefer us.free();
++    const ds = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(down_scale));
++    return .{ .up = up, .down = down, .up_scale = us, .down_scale = ds, .width = width, .dims = dims, .count = expert_ids.len, .first = 0, .format = .fp8g };
++}
++
+ fn drained(d: *const cuda.Driver, e: anyerror) anyerror {
+     cuda.completion.drain(d, .{ .d = d, .handle = null }, "an FP8 expert upload's default stream and context did not drain");
+     return e;
+diff --git a/zig/src/families/flashnext/cuda_mixed_experts.zig b/zig/src/families/flashnext/cuda_mixed_experts.zig
+index b820686..7fe263a 100644
+--- a/zig/src/families/flashnext/cuda_mixed_experts.zig
++++ b/zig/src/families/flashnext/cuda_mixed_experts.zig
+@@ -7,6 +7,8 @@ const projections = @import("cuda_projection_load.zig");
+ 
+ pub const Owned = struct {
+     experts: routed.Owned,
++    hot_fp8: ?routed.Owned = null,
++    hot_lut: ?cuda.DeviceBuffer = null,
+     tfq3: ?cuda.tfq3.OwnedMoeLayer = null,
+     tfq3_tables: ?cuda.DeviceBuffer = null,
+     tfq4_tables: ?cuda.tfq4.UploadedTables = null,
+@@ -26,6 +28,8 @@ pub const Owned = struct {
+         if (self.tfq3) |*t| t.deinit();
+         if (self.tfq4_tables) |*b| b.free();
+         if (self.tfq3_tables) |*b| b.free();
++        if (self.hot_lut) |*b| b.free();
++        if (self.hot_fp8) |*h| h.free();
+         self.experts.free();
+         for (&self.shared) |*p| p.free();
+         if (self.shared_gu) |*gu| gu.free();
+@@ -59,5 +63,71 @@ pub fn load(a: std.mem.Allocator, d: *cuda.Driver, store: *wt.Store, prefix: []c
+         }
+         shared_gu = try projections.loadInterleavedGateUp(a, d, store, prefix, width, wt.dims, if (split) sc else null);
+     }
+-    return .{ .experts = e, .shared = shared, .shared_gu = shared_gu, .rank = rank, .world = world, .split_shared = split, .shared_width = width };
++    var hot_fp8: ?routed.Owned = null;
++    var hot_lut: ?cuda.DeviceBuffer = null;
++    if (e.format == .nvfp4) {
++        const beast = @import("cuda_beast_env.zig");
++        if (beast.path("TF_BEAST_HOTBP_FP8_DIR")) |fp8_dir| {
++            if (beast.path("TF_BEAST_HOTBP_MAP")) |map_path| {
++                if (parseLayerIndex(prefix)) |li| {
++                    var lut: [256]i32 = @splat(-1);
++                    var ids_buf: [256]usize = undefined;
++                    const hot_n = try loadHotIdsForLayer(a, store.io, map_path, li, e.first, e.count, &lut, &ids_buf);
++                    if (hot_n > 0) {
++                        var fp8_store = try wt.Store.open(a, store.io, fp8_dir);
++                        defer fp8_store.deinit();
++                        hot_fp8 = try @import("cuda_fp8_experts_load.zig").loadSubset(a, d, &fp8_store, prefix, ids_buf[0..hot_n], e.dims, e.width);
++                        errdefer if (hot_fp8) |*h| h.free();
++                        hot_lut = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(&lut));
++                        std.log.info("flashnext: HotBP layer {d} rank {d}/{d}: {d} hot FP8G experts + {d} cold NVFP4 experts", .{ li, rank, world, hot_n, e.count - hot_n });
++                    }
++                }
++            }
++        }
++    }
++    return .{ .experts = e, .hot_fp8 = hot_fp8, .hot_lut = hot_lut, .shared = shared, .shared_gu = shared_gu, .rank = rank, .world = world, .split_shared = split, .shared_width = width };
++}
++
++
++fn parseLayerIndex(prefix: []const u8) ?usize {
++    const marker = ".layers.";
++    const idx = std.mem.indexOf(u8, prefix, marker) orelse return null;
++    const rest = prefix[idx + marker.len ..];
++    const dot = std.mem.indexOfScalar(u8, rest, '.') orelse rest.len;
++    return std.fmt.parseInt(usize, rest[0..dot], 10) catch null;
++}
++
++fn loadHotIdsForLayer(
++    a: std.mem.Allocator,
++    io: std.Io,
++    map_path: []const u8,
++    layer_idx: usize,
++    first: usize,
++    count: usize,
++    lut: *[256]i32,
++    out_ids: *[256]usize,
++) !usize {
++    const text = try std.Io.Dir.cwd().readFileAlloc(io, map_path, a, .limited(1 << 20));
++    defer a.free(text);
++    var lines = std.mem.splitScalar(u8, text, '\n');
++    var cur: usize = 0;
++    while (lines.next()) |raw_line| {
++        const line = std.mem.trim(u8, raw_line, " \t\r");
++        if (line.len == 0 or line[0] == '#') continue;
++        if (cur == layer_idx) {
++            var n: usize = 0;
++            var toks = std.mem.tokenizeAny(u8, line, " ,\t");
++            while (toks.next()) |tok| {
++                const eid = std.fmt.parseInt(usize, tok, 10) catch continue;
++                if (eid >= first and eid < first + count and eid < 256 and lut[eid] == -1) {
++                    lut[eid] = @intCast(n);
++                    out_ids[n] = eid;
++                    n += 1;
++                }
++            }
++            return n;
++        }
++        cur += 1;
++    }
++    return 0;
+ }
+diff --git a/zig/src/families/flashnext/cuda_moe_native.zig b/zig/src/families/flashnext/cuda_moe_native.zig
+index 9c87505..3032996 100644
+--- a/zig/src/families/flashnext/cuda_moe_native.zig
++++ b/zig/src/families/flashnext/cuda_moe_native.zig
+@@ -138,10 +138,34 @@ fn runWithSideOptEx(self: anytype, native: *const mixed.Owned, n: usize, pairs:
+     switch (owned.format) {
+         .nvfp4 => {
+             const pt = nvfp4_tile.size(self.k, n);
+-            if (use_ep_fused) try self.k.router.routeEp(self.stream, picks, pairs, owned.first, e, pt, plan) else try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
+-            const items = cuda.grouped.maxItems(pairs, e, pt);
+-            try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
+-            try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
++            if (native.hot_fp8 != null and native.hot_lut != null and self.tri.own != null) {
++                const hot = &native.hot_fp8.?;
++                const lut = native.hot_lut.?;
++                try self.tri.own.?.route.hotbpSplit(self.stream, s.picks, lut.ptr, s.picks_hot, s.picks_ep, pairs);
++                // Cold plane: native sm_121a NVFP4
++                if (use_ep_fused) {
++                    try self.k.router.routeEp(self.stream, s.picks_ep, pairs, owned.first, e, pt, plan);
++                } else {
++                    const cold_p = if (native.world == 1) s.picks_ep else try ownPicks(self, s.picks_ep, s.picks_ep, pairs, owned.first, owned.count);
++                    try self.k.router.route(self.stream, cold_p, pairs, e, pt, plan);
++                }
++                const items = cuda.grouped.maxItems(pairs, e, pt);
++                try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
++                try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
++                // Hot plane: 1x64/128x128 FP8G into strictly disjoint slots of s.y
++                const hot_prompt = pt != 16;
++                const hot_tile: usize = if (hot_prompt) cuda.experts.promptTile(.fp8g) else 16;
++                try self.k.router.route(self.stream, s.picks_hot, pairs, hot.count, hot_tile, plan);
++                const hot_items = cuda.grouped.maxItems(pairs, hot.count, hot_tile);
++                const hot_skip: i32 = @intCast(hot.count);
++                try self.k.fp8.run(self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, hot.view(), plan, hot_prompt, s.moe_act, hot_items, hot_skip);
++                try self.k.fp8.run(self.stream, .down_f32, .{ .x = s.moe_act, .stride = hot.width }, hot.view(), plan, hot_prompt, s.y, hot_items, hot_skip);
++            } else {
++                if (use_ep_fused) try self.k.router.routeEp(self.stream, picks, pairs, owned.first, e, pt, plan) else try self.k.router.route(self.stream, picks, pairs, e, pt, plan);
++                const items = cuda.grouped.maxItems(pairs, e, pt);
++                try nvfp4_tile.run(self.k, pt, self.stream, .up, .{ .x = s.mixed, .stride = dims, .slots = s.slots }, owned.view(), plan, s.moe_act, items, skip);
++                try nvfp4_tile.run(self.k, pt, self.stream, .down_f32, .{ .x = s.moe_act, .stride = owned.width }, owned.view(), plan, s.y, items, skip);
++            }
+         },
+         .fp8g => {
+             // On TP2/TP4 EP64/EP128, n<256 has <8 tokens/expert (M=65..72 CONC_8 has ~2.2 tok/expert -> 75% idle warps in tile=64 prompt_up_q!):
+@@ -353,6 +377,17 @@ fn runWithSideOptEx(self: anytype, native: *const mixed.Owned, n: usize, pairs:
+     if (side != null) try shared.join(self, side, native, n) else try @import("cuda_shared_split.zig").run(self, native, n);
+     if (native.world != 1) {
+         const collective = self.m.collective orelse return error.TensorParallelUnavailable;
++        // 18x smaller RoCE AllReduce: reduce s.y locally with s.wts into [n, dims] BF16 s.branch and AllReduce BF16!
++        if (owned.format == .nvfp4 and @import("cuda_beast_env.zig").flag("TF_BEAST_NVFP4_BF16_AR", true)) {
++            if (self.tri.own) |glue| {
++                if (glue.route.weighted_y_bf16_fn != null) {
++                    try glue.route.weightedYToBf16(self.stream, s.y, s.wts, s.branch, n, s.slots, dims);
++                    try collective.sumBf16(self.stream, s.branch, n * dims);
++                    self.pending_bf16 = true;
++                    return;
++                }
++            }
++        }
+         if (exchange.rowSplit(native.world, n)) return exchange.run(self, collective, n);
+         try collective.sum(self.stream, s.y, pairs * dims);
+     }
+-- 
+2.43.0
+

@@ -1,0 +1,191 @@
+From a5bd5198b7f74e3031198393ca19a4e856c42010 Mon Sep 17 00:00:00 2001
+From: Random Llama Lab <lab@randomllama.local>
+Date: Fri, 11 Dec 2026 19:10:15 -0600
+Subject: [PATCH 5/6] r4+r5: Free-Ride Coalesced Top-K <256,8> + Zero-Sync
+ IG-DREM survival probe + Router Energy Profiler
+
+---
+ zig/src/families/flashnext/cuda_batch.zig     | 67 +++++++++++++++--
+ .../flashnext/cuda_beast_router_dump.zig      | 75 +++++++++++++++++++
+ 2 files changed, 136 insertions(+), 6 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_beast_router_dump.zig
+
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index 0a8ee1d..b3b741d 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -120,6 +120,7 @@ pub fn Pass(comptime Tri: type) type {
+         pending_bf16: bool = false,
+         /// Pending MoE IPC AllReduce deferred to fuse into the next layer's hc_writeback[_norm] (0=none, 1=f32, 2=shared, 3=ar2_f32).
+         pending_ipc_moe: u8 = 0,
++        cur_layer: usize = 0,
+         /// Allow moe_native to defer its IPC AllReduce into the next hc_writeback[_norm].
+         defer_moe_ipc: bool = false,
+         /// Allow moe_native to defer its prefill two-shot IPC AR into the next hc_writeback<5,8,4>.
+@@ -722,15 +723,68 @@ pub fn Pass(comptime Tri: type) type {
+             }
+             const side_forked = if (lw.native_experts) |*native| try moe_native.earlySideFork(self, native, n) else false;
+             try self.tri.routerMany(s.mixed, lw.router.ptr, s.router_l, dims, n);
+-            if (lw.native_experts) |*native| {
+-                if (moe_native.canFusedTopkPlan(self, native, n, pairs, keep.moe_ids, keep.moe_wts)) {
+-                    return moe_native.runWithFusedTopk(self, native, n, pairs, plan, side_forked);
+-                }
+-                if (moe_native.canFusedTopkQuantClear(self, native, n, keep.moe_ids, keep.moe_wts)) {
+-                    return moe_native.runWithTopkQuantClear(self, native, n, pairs, plan, side_forked);
++            const beast_mod = @import("cuda_beast_env.zig");
++            const coal_a = beast_mod.size("TF_BEAST_COAL_ANCHOR", 8);
++            const coal_s = beast_mod.size("TF_BEAST_COAL_SPEC", 8);
++            const igdrem_on = beast_mod.flag("TF_BEAST_IGDREM", false);
++            const dump_on = beast_mod.path("TF_BEAST_ROUTER_DUMP") != null;
++            const coal_wanted = (coal_a < 8 or coal_s < 8) and n >= 2 and n <= 32;
++            const igdrem_wanted = igdrem_on and n >= 2 and n <= 32 and self.cur_layer >= 15;
++            const need_unfused_topk = coal_wanted or igdrem_wanted or dump_on;
++            if (!need_unfused_topk) {
++                if (lw.native_experts) |*native| {
++                    if (moe_native.canFusedTopkPlan(self, native, n, pairs, keep.moe_ids, keep.moe_wts)) {
++                        return moe_native.runWithFusedTopk(self, native, n, pairs, plan, side_forked);
++                    }
++                    if (moe_native.canFusedTopkQuantClear(self, native, n, keep.moe_ids, keep.moe_wts)) {
++                        return moe_native.runWithTopkQuantClear(self, native, n, pairs, plan, side_forked);
++                    }
+                 }
+             }
+             try self.tri.topkMany(s.router_l, s.picks, s.wts, n, s.slots);
++            if (dump_on) {
++                @import("cuda_beast_router_dump.zig").record(self.stream, self.cur_layer, s.picks, s.wts, n, s.slots);
++            }
++            if ((coal_wanted or igdrem_wanted) and self.tri.own != null) {
++                const glue = self.tri.own.?;
++                var anchor_mask: u64 = 1;
++                if (self.lanes.len > 0) {
++                    anchor_mask = 0;
++                    var row0: usize = 0;
++                    for (self.lanes) |l| {
++                        if (row0 < 64) anchor_mask |= (@as(u64, 1) << @intCast(row0));
++                        row0 += l.rows;
++                    }
++                }
++                if (igdrem_wanted and self.cur_layer == 15) {
++                    const tau = beast_mod.real("TF_BEAST_IGDREM_THRESH", 0.35);
++                    @import("cuda_beast_router_dump.zig").ensureIgdremWeights(self.stream, s.igdrem_probe_w);
++                    try glue.route.igdremSurvival(self.stream, s.router_l, s.mixed, s.igdrem_probe_w, anchor_mask, tau, n, dims, dims, experts_n + 1, s.igdrem_mask);
++                }
++                // Strictly protect DFlash2 tap layers {19, 23, 27, 31, 35} and readout L39 from Coal256!
++                const is_tap = (self.cur_layer == 19 or self.cur_layer == 23 or self.cur_layer == 27 or self.cur_layer == 31 or self.cur_layer == 35 or self.cur_layer == 39);
++                const min_l = beast_mod.size("TF_BEAST_COAL_MIN_LAYER", 2);
++                const max_l = beast_mod.size("TF_BEAST_COAL_MAX_LAYER", 38);
++                const do_coal_here = coal_wanted and !is_tap and self.cur_layer >= min_l and self.cur_layer <= max_l;
++                const do_igdrem_here = igdrem_wanted and self.cur_layer >= 16;
++                if (do_coal_here or do_igdrem_here) {
++                    const margin = beast_mod.real("TF_BEAST_COAL_MARGIN", 0.85);
++                    try glue.route.coupledFreeRide(
++                        self.stream,
++                        s.picks,
++                        s.wts,
++                        if (do_igdrem_here) s.igdrem_mask else 0,
++                        anchor_mask,
++                        n,
++                        s.slots,
++                        do_igdrem_here,
++                        if (do_coal_here) 1 else 0,
++                        if (do_coal_here) coal_a else 8,
++                        if (do_coal_here) coal_s else 8,
++                        margin,
++                    );
++                }
++            }
+             try self.copy(keep.moe_ids, s.picks, pairs * 4);
+             try self.copy(keep.moe_wts, s.wts, pairs * 4);
+             const e = experts_n + 1;
+@@ -960,6 +1014,7 @@ pub fn Pass(comptime Tri: type) type {
+                 ((self.hooks.streams != 0 or self.hooks.keep_tail) and self.hooks.logits != .all and std.meta.eql(next_keep, HcKeep{}));
+             self.defer_moe_ar2 = keep.moe_branch == 0 and self.addAt(layer) == null and !next_fuses and next_wb_all and
+                 dims == 2048 and streams == 4 and (if (self.m.collective) |c| c.canAr2HcWb(n) else false);
++            self.cur_layer = layer;
+             try self.moeBlockKeep(lw, keep);
+             self.defer_moe_ipc = false;
+             self.defer_moe_ar2 = false;
+diff --git a/zig/src/families/flashnext/cuda_beast_router_dump.zig b/zig/src/families/flashnext/cuda_beast_router_dump.zig
+new file mode 100644
+index 0000000..ace6188
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_beast_router_dump.zig
+@@ -0,0 +1,75 @@
++//! Empirical 40x256 router-energy profiler (for HotBP calibration) and IG-DREM probe weight loader.
++const std = @import("std");
++const cuda = @import("cuda");
++const beast = @import("cuda_beast_env.zig");
++
++var energy: [40][256]f64 = @splat(@splat(0.0));
++var hits: [40][256]u64 = @splat(@splat(0));
++var total_rows: u64 = 0;
++var probe_uploaded: bool = false;
++
++pub fn record(stream: cuda.Stream, layer: usize, picks_dev: u64, wts_dev: u64, n: usize, slots: usize) void {
++    if (layer >= 40 or n == 0 or slots < 8) return;
++    const dump_path = beast.path("TF_BEAST_ROUTER_DUMP") orelse return;
++    // Only record outside graph capture
++    var status: u32 = 0;
++    if (stream.d.api.cuStreamIsCapturing(stream.handle, &status) == 0 and status != 0) return;
++    const cap = @min(n, 256);
++    var p_host: [256 * 12]i32 = undefined;
++    var w_host: [256 * 12]f32 = undefined;
++    const cnt = cap * slots;
++    if (cnt > p_host.len) return;
++    stream.synchronize() catch return;
++    cuda.memory.download(stream.d, picks_dev, std.mem.sliceAsBytes(p_host[0..cnt])) catch return;
++    cuda.memory.download(stream.d, wts_dev, std.mem.sliceAsBytes(w_host[0..cnt])) catch return;
++    for (0..cap) |r| {
++        for (0..8) |k| {
++            const e = p_host[r * slots + k];
++            const w = w_host[r * slots + k];
++            if (e >= 0 and e < 256) {
++                energy[layer][@intCast(e)] += @as(f64, w) * @as(f64, w);
++                hits[layer][@intCast(e)] += 1;
++            }
++        }
++    }
++    if (layer == 39) {
++        total_rows += cap;
++        if (total_rows >= 32 and (total_rows % 64 < cap or total_rows <= 128)) {
++            flush(dump_path);
++        }
++    }
++}
++
++fn flush(path: []const u8) void {
++    const file = std.fs.cwd().createFile(path, .{}) catch return;
++    defer file.close();
++    var buf: [65536]u8 = undefined;
++    var w = file.writer(&buf);
++    w.interface.print("# rows={d}\n", .{total_rows}) catch return;
++    for (0..40) |l| {
++        for (0..256) |e| {
++            if (e > 0) w.interface.writeByte(',') catch return;
++            w.interface.print("{d:.6}", .{energy[l][e]}) catch return;
++        }
++        w.interface.writeByte('\n') catch return;
++    }
++    w.interface.flush() catch return;
++}
++
++pub fn ensureIgdremWeights(stream: cuda.Stream, dev_ptr: u64) void {
++    if (probe_uploaded) return;
++    // Calibrated 8-feature linear survival probe:
++    // [bias, ent, max_p, gap, h_rms, pos_idx, rel_ent, rel_rms]
++    // Overrideable via TF_BEAST_IGDREM_WEIGHTS="w0,w1,w2,w3,w4,w5,w6,w7"
++    var w: [8]f32 = .{ 1.80, -0.55, 2.20, 1.40, 0.0, -0.28, -0.85, -0.35 };
++    if (beast.path("TF_BEAST_IGDREM_WEIGHTS")) |raw| {
++        var it = std.mem.tokenizeAny(u8, raw, ", ");
++        var i: usize = 0;
++        while (it.next()) |tok| : (i += 1) {
++            if (i >= 8) break;
++            w[i] = std.fmt.parseFloat(f32, tok) catch w[i];
++        }
++    }
++    cuda.memory.upload(stream.d, dev_ptr, std.mem.sliceAsBytes(&w)) catch return;
++    probe_uploaded = true;
++}
+-- 
+2.43.0
+

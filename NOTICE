@@ -1,0 +1,13 @@
+spark-cyberfrost-1000gbs-moe / dgx-spark-cyberfrost-tp2-recipe
+Copyright 2026 Robert Hattala / Random Llama Software, LLC
+
+This software builds upon and attributes the following upstream projects and models:
+- Blackfrost-AI / Cyber-Frost-35B (BF16, FP8, NVFP4, DFlash2 checkpoints, fetched directly by user from Hugging Face)
+- Qwen / Alibaba Qwen4-35B-A3B hybrid GDN + QSA MoE architecture (40 layers, E=256, K=8)
+- MiaAI-Lab / Qwen4-35B-FP8-DGX-Spark (upstream TensorFold Qwen4 flashnext foundation)
+- TensorFold (ashhart/TensorFold) native CUDA/Zig inference engine (sm_121a Blackwell GB10 kernels)
+- drowzeys / keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark (Apache-2.0 sm_121 NVFP4 + DFlash2 reference)
+- Blackfrost-AI / hyperflare-recipes (sm_121 NVFP4 and PLE telemetry reference)
+- Turboderp / ExLlamaV3 & local-inference-lab / b12x (RoCEnante sm_121 Blackwell kernel inspiration)
+
+No model weights, checkpoints, or proprietary binaries are redistributed in this repository.

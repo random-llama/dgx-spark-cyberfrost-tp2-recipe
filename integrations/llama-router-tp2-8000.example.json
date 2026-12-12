@@ -1,0 +1,49 @@
+{
+  "description": "Sanitized Llama Router topology-aware :8000 TP=2 + router-cyber-max Best-of-2 example",
+  "spark_ports": {
+    "8897": {
+      "engine": "deepseek_beast_p17",
+      "topology": "tp2",
+      "context_window": 1048576
+    },
+    "8898": {
+      "engine": "glm53_1104_beast",
+      "topology": "tp2",
+      "context_window": 1048576
+    },
+    "8000_tp2": {
+      "engine": "cyberfrost_tp2",
+      "served_model": "Cyber-Frost-35B-TP2",
+      "topology": "tp2",
+      "endpoints": [
+        "http://<SPARK1_HOST>:8000/v1"
+      ],
+      "context_window": 1048576,
+      "lanes": 16,
+      "vision": true
+    },
+    "8000_dp2_rollback": {
+      "engine": "qwen4_dp2",
+      "served_model": "Qwen4-35B-A3B",
+      "topology": "dp2",
+      "endpoints": [
+        "http://<SPARK1_HOST>:8000/v1",
+        "http://<SPARK2_HOST>:8000/v1"
+      ],
+      "context_window": 262144,
+      "lanes": 32,
+      "vision": true
+    }
+  },
+  "aliases": {
+    "router-spark": "Follows verified live Spark engine (auto-resolves served model & 1M ctx)",
+    "router-spark-fast": "Follows verified live Spark engine with enable_thinking=false",
+    "router-cyber-max": "Dispatches 2 parallel xhigh trajectories on :8000 and picks the winner locally (0 cloud calls)"
+  },
+  "verified_canary_receipt": {
+    "doctor": "9/9 PASS",
+    "watchdog_probe_spark": "PASS (TP=2 healthy with spark-2:8000 closed)",
+    "watchdog_full": "8/8 PASS",
+    "best_of_2_score": "8/8 (100%)"
+  }
+}

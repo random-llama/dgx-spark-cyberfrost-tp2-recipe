@@ -1,0 +1,309 @@
+From b922b80ce563c3488eb3a021144711fce3aac34c Mon Sep 17 00:00:00 2001
+From: Random Llama Lab <lab@randomllama.local>
+Date: Fri, 11 Dec 2026 19:10:16 -0600
+Subject: [PATCH 6/6] r6: Margin-Bounded Target HeadK4 4-bit vocab shadow
+ (TF_BEAST_HEADK4=1)
+
+---
+ zig/src/cuda/route_rows.zig                   |  4 +-
+ .../families/flashnext/cuda_batch_head.zig    |  6 +-
+ .../families/flashnext/cuda_beast_headk4.zig  | 35 ++++++++
+ .../flashnext/cuda_beast_router_dump.zig      | 39 +++++----
+ .../families/flashnext/cuda_projection.zig    | 85 +++++++++++++++----
+ zig/src/families/flashnext/cuda_prompt.zig    |  3 +
+ 6 files changed, 136 insertions(+), 36 deletions(-)
+ create mode 100644 zig/src/families/flashnext/cuda_beast_headk4.zig
+
+diff --git a/zig/src/cuda/route_rows.zig b/zig/src/cuda/route_rows.zig
+index 02e16cc..9d9ea98 100644
+--- a/zig/src/cuda/route_rows.zig
++++ b/zig/src/cuda/route_rows.zig
+@@ -343,11 +343,11 @@ pub const RouteRows = struct {
+         try launch_.launch(f, .{ .grid = .{ .x = @intCast((v_local + 3) / 4), .y = @intCast(rows), .z = 1 }, .block = .{ .x = 128 } }, s, &a);
+     }
+ 
+-    pub fn headk4MarginCheck(g: *const RouteRows, s: Stream, logits: u64, rows: usize, v: usize, margin_thresh: f32, top1_id: u64, margin_out: u64, need_exact: u64, exact_count: u64) !void {
++    pub fn headk4MarginCheck(g: *const RouteRows, s: Stream, logits_ptr: u64, rows: usize, v: usize, margin_thresh: f32, top1_id: u64, margin_out: u64, need_exact: u64, exact_count: u64) !void {
+         const f = g.headk4_margin_fn orelse return error.MissingKernel;
+         if (rows == 0) return;
+         var a: launch_.Args = .{};
+-        a.add(logits);
++        a.add(logits_ptr);
+         a.add(@as(i32, @intCast(v)));
+         a.add(@as(i32, @intCast(v)));
+         a.add(margin_thresh);
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index 4d50e53..e86e3f1 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -127,6 +127,7 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+     const s = self.s;
+     if (self.m.head.n == vocab) {
++        if (try @import("cuda_beast_headk4.zig").tryHeadK4(self, out, n, vocab)) return;
+         _ = try self.lane(s.mixed, s.xsm, self.m.head, out, s.dummy, n, 1);
+         return;
+     }
+@@ -135,7 +136,9 @@ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+     if (shard == 0 or vocab % shard != 0) return error.UnexpectedTensor;
+     const world = vocab / shard;
+     if ((world != 2 and world != 4) or n > s.cap or n > s.head_rows) return error.UnexpectedTensor;
+-    _ = try self.lane(s.mixed, s.xsm, self.m.head, s.head_local, s.dummy, n, 1);
++    if (!(try @import("cuda_beast_headk4.zig").tryHeadK4(self, s.head_local, n, shard))) {
++        _ = try self.lane(s.mixed, s.xsm, self.m.head, s.head_local, s.dummy, n, 1);
++    }
+     const hr = self.hooks.head_reduce;
+     const draw_batch = @import("cuda_draw_batch.zig");
+     if (hr == 1 and n <= draw_batch.rows_max) {
+@@ -196,3 +199,4 @@ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+     }
+     for (0..n) |r| try c.gather(self.stream, s.head_local + r * shard * 2, out + r * vocab * 2, shard);
+ }
++
+diff --git a/zig/src/families/flashnext/cuda_beast_headk4.zig b/zig/src/families/flashnext/cuda_beast_headk4.zig
+new file mode 100644
+index 0000000..b03ad2b
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_beast_headk4.zig
+@@ -0,0 +1,35 @@
++//! Margin-Bounded Target HeadK4 4-bit vocabulary shadow dispatch (zero greedy argmax drift).
++const std = @import("std");
++const cuda = @import("cuda");
++const wt = @import("cuda_prompt_wt.zig");
++const dims = wt.dims;
++
++pub fn tryHeadK4(self: anytype, dst: u64, n: usize, v_local: usize) !bool {
++    const beast = @import("cuda_beast_env.zig");
++    if (!beast.flag("TF_BEAST_HEADK4", false)) return false;
++    const hq = self.m.head.headk4_q orelse return false;
++    const hs = self.m.head.headk4_s orelse return false;
++    const hz = self.m.head.headk4_z orelse return false;
++    if (hq.ptr == 0 or n == 0 or n > 16) return false;
++    const glue = self.tri.own orelse return false;
++    if (glue.route.headk4_gemv_fn == null or glue.route.headk4_margin_fn == null) return false;
++    const s = self.s;
++    const margin = beast.real("TF_BEAST_HEADK4_MARGIN", 2.5);
++    var capturing: cuda.abi.CaptureStatus = .none;
++    const is_cap = (self.stream.d.api.cuStreamIsCapturing(self.stream.handle, &capturing) == 0 and capturing != .none);
++    if (is_cap and !beast.flag("TF_BEAST_HEADK4_IN_GRAPH", false)) return false;
++    try glue.route.headk4Gemv(self.stream, s.mixed, hq.ptr, hs.ptr, hz.ptr, dst, n, v_local, dims);
++    if (!is_cap and margin > 0.0) {
++        const d_top1 = s.headk4_meta;
++        const d_margin = s.headk4_meta + 256;
++        const d_need = s.headk4_meta + 512;
++        const d_cnt = s.headk4_meta + 768;
++        try self.stream.d.check(self.stream.d.api.cuMemsetD32Async(d_cnt, 0, 1, self.stream.handle), "cuMemsetD32Async");
++        try glue.route.headk4MarginCheck(self.stream, dst, n, v_local, margin, d_top1, d_margin, d_need, d_cnt);
++        try self.stream.synchronize();
++        var host_cnt: i32 = 0;
++        try cuda.memory.download(self.stream.d, d_cnt, std.mem.asBytes(&host_cnt));
++        if (host_cnt > 0) return false; // Margin inside uncertainty band -> fall back to exact FP8G/BF16 lm_head!
++    }
++    return true;
++}
+diff --git a/zig/src/families/flashnext/cuda_beast_router_dump.zig b/zig/src/families/flashnext/cuda_beast_router_dump.zig
+index ace6188..5823fc9 100644
+--- a/zig/src/families/flashnext/cuda_beast_router_dump.zig
++++ b/zig/src/families/flashnext/cuda_beast_router_dump.zig
+@@ -11,9 +11,8 @@ var probe_uploaded: bool = false;
+ pub fn record(stream: cuda.Stream, layer: usize, picks_dev: u64, wts_dev: u64, n: usize, slots: usize) void {
+     if (layer >= 40 or n == 0 or slots < 8) return;
+     const dump_path = beast.path("TF_BEAST_ROUTER_DUMP") orelse return;
+-    // Only record outside graph capture
+-    var status: u32 = 0;
+-    if (stream.d.api.cuStreamIsCapturing(stream.handle, &status) == 0 and status != 0) return;
++    var status: cuda.abi.CaptureStatus = .none;
++    if (stream.d.api.cuStreamIsCapturing(stream.handle, &status) == 0 and status != .none) return;
+     const cap = @min(n, 256);
+     var p_host: [256 * 12]i32 = undefined;
+     var w_host: [256 * 12]f32 = undefined;
+@@ -41,26 +40,33 @@ pub fn record(stream: cuda.Stream, layer: usize, picks_dev: u64, wts_dev: u64, n
+ }
+ 
+ fn flush(path: []const u8) void {
+-    const file = std.fs.cwd().createFile(path, .{}) catch return;
+-    defer file.close();
+-    var buf: [65536]u8 = undefined;
+-    var w = file.writer(&buf);
+-    w.interface.print("# rows={d}\n", .{total_rows}) catch return;
++    var path_buf: [512]u8 = undefined;
++    if (path.len >= path_buf.len) return;
++    @memcpy(path_buf[0..path.len], path);
++    path_buf[path.len] = 0;
++    const fp = std.c.fopen(@ptrCast(&path_buf), "w") orelse return;
++    defer _ = std.c.fclose(fp);
++    var line_buf: [8192]u8 = undefined;
++    const hdr = std.fmt.bufPrint(&line_buf, "# rows={d}\n", .{total_rows}) catch return;
++    _ = std.c.fwrite(hdr.ptr, 1, hdr.len, fp);
+     for (0..40) |l| {
++        var pos: usize = 0;
+         for (0..256) |e| {
+-            if (e > 0) w.interface.writeByte(',') catch return;
+-            w.interface.print("{d:.6}", .{energy[l][e]}) catch return;
++            const s = std.fmt.bufPrint(line_buf[pos..], "{s}{d:.6}", .{ if (e > 0) "," else "", energy[l][e] }) catch break;
++            pos += s.len;
+         }
+-        w.interface.writeByte('\n') catch return;
++        if (pos < line_buf.len) {
++            line_buf[pos] = '\n';
++            pos += 1;
++        }
++        _ = std.c.fwrite(&line_buf, 1, pos, fp);
+     }
+-    w.interface.flush() catch return;
+ }
+ 
+ pub fn ensureIgdremWeights(stream: cuda.Stream, dev_ptr: u64) void {
+     if (probe_uploaded) return;
+-    // Calibrated 8-feature linear survival probe:
+-    // [bias, ent, max_p, gap, h_rms, pos_idx, rel_ent, rel_rms]
+-    // Overrideable via TF_BEAST_IGDREM_WEIGHTS="w0,w1,w2,w3,w4,w5,w6,w7"
++    var status: cuda.abi.CaptureStatus = .none;
++    if (stream.d.api.cuStreamIsCapturing(stream.handle, &status) == 0 and status != .none) return;
+     var w: [8]f32 = .{ 1.80, -0.55, 2.20, 1.40, 0.0, -0.28, -0.85, -0.35 };
+     if (beast.path("TF_BEAST_IGDREM_WEIGHTS")) |raw| {
+         var it = std.mem.tokenizeAny(u8, raw, ", ");
+@@ -70,6 +76,7 @@ pub fn ensureIgdremWeights(stream: cuda.Stream, dev_ptr: u64) void {
+             w[i] = std.fmt.parseFloat(f32, tok) catch w[i];
+         }
+     }
+-    cuda.memory.upload(stream.d, dev_ptr, std.mem.sliceAsBytes(&w)) catch return;
++    const bytes = std.mem.sliceAsBytes(&w);
++    _ = stream.d.api.cuMemcpyHtoD_v2(dev_ptr, bytes.ptr, bytes.len);
+     probe_uploaded = true;
+ }
+diff --git a/zig/src/families/flashnext/cuda_projection.zig b/zig/src/families/flashnext/cuda_projection.zig
+index a5b9eab..88969d1 100644
+--- a/zig/src/families/flashnext/cuda_projection.zig
++++ b/zig/src/families/flashnext/cuda_projection.zig
+@@ -7,11 +7,11 @@ pub const Projection = struct {
+     w: cuda.DeviceBuffer,
+     s: cuda.DeviceBuffer,
+     b: cuda.DeviceBuffer,
+-    shadow_w: cuda.DeviceBuffer,
+-    shadow_s: cuda.DeviceBuffer,
+-    headk4_q: cuda.DeviceBuffer,
+-    headk4_s: cuda.DeviceBuffer,
+-    headk4_z: cuda.DeviceBuffer,
++    shadow_w: ?cuda.DeviceBuffer = null,
++    shadow_s: ?cuda.DeviceBuffer = null,
++    headk4_q: ?cuda.DeviceBuffer = null,
++    headk4_s: ?cuda.DeviceBuffer = null,
++    headk4_z: ?cuda.DeviceBuffer = null,
+     n: usize,
+     k: usize,
+     native: ?cuda.qmmf.Weight = null,
+@@ -21,21 +21,16 @@ pub const Projection = struct {
+         self.w.free();
+         self.s.free();
+         self.b.free();
+-        self.shadow_w.free();
+-        self.shadow_s.free();
+-        self.headk4_q.free();
+-        self.headk4_s.free();
+-        self.headk4_z.free();
++        if (self.shadow_w) |*x| x.free();
++        if (self.shadow_s) |*x| x.free();
++        if (self.headk4_q) |*x| x.free();
++        if (self.headk4_s) |*x| x.free();
++        if (self.headk4_z) |*x| x.free();
+     }
+ 
+     pub fn empty(d: *const cuda.Driver) Projection {
+         const z: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0 };
+-        return .{
+-            .w = z, .s = z, .b = z,
+-            .shadow_w = z, .shadow_s = z,
+-            .headk4_q = z, .headk4_s = z, .headk4_z = z,
+-            .n = 0, .k = 0,
+-        };
++        return .{ .w = z, .s = z, .b = z, .n = 0, .k = 0 };
+     }
+ };
+ 
+@@ -59,7 +54,7 @@ pub fn dense(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safeten
+     p.k = k;
+     p.native = cuda.modelopt.bf16Weight(p.w.ptr, n, k);
+     if (n <= 65536 and @import("cuda_beast_env.zig").flag("TF_BEAST_PREFILL_SHADOW", false)) {
+-        var sh = try denseFp8g(gpa, driver, t);
++        const sh = try denseFp8g(gpa, driver, t);
+         p.shadow_w = sh.w;
+         p.shadow_s = sh.s;
+         p.shadow_native = sh.native;
+@@ -161,3 +156,59 @@ pub fn mxfp8(gpa: std.mem.Allocator, driver: *const cuda.Driver, w: core.safeten
+     p.native = cuda.mxfp8.weight(p.w.ptr, p.s.ptr, n, k);
+     return p;
+ }
++
++
++fn f32ToF16Bits(v: f32) u16 {
++    return @bitCast(@as(f16, @floatCast(v)));
++}
++
++/// Quantize a BF16 [v_local, k] lm_head shard to 4-bit affine groups of 64 (matching headk4_shadow.cuh: >=20 dB SQNR).
++pub fn buildHeadK4(gpa: std.mem.Allocator, driver: *const cuda.Driver, t: core.safetensors.Tensor, p: *Projection) !void {
++    if (t.rank != 2 or t.dtype != .bf16 or t.dim(0) == 0 or t.dim(1) % 64 != 0) return error.UnexpectedTensor;
++    const v = t.dim(0);
++    const k = t.dim(1);
++    const n_groups = k / 64;
++    const w4 = try gpa.alloc(u32, v * (k / 8));
++    defer gpa.free(w4);
++    const sc = try gpa.alloc(u16, v * n_groups);
++    defer gpa.free(sc);
++    const bi = try gpa.alloc(u16, v * n_groups);
++    defer gpa.free(bi);
++    for (0..v) |row| {
++        for (0..n_groups) |g| {
++            const base = row * k + g * 64;
++            var lo: f32 = 1e30;
++            var hi: f32 = -1e30;
++            var vals: [64]f32 = undefined;
++            for (0..64) |i| {
++                const fv = bf16ToF32(std.mem.readInt(u16, t.bytes[(base + i) * 2 ..][0..2], .little));
++                vals[i] = fv;
++                if (fv < lo) lo = fv;
++                if (fv > hi) hi = fv;
++            }
++            const span = hi - lo;
++            const scale: f32 = if (span > 1e-8) span / 15.0 else 0.0;
++            const inv: f32 = if (span > 1e-8) 15.0 / span else 0.0;
++            sc[row * n_groups + g] = f32ToF16Bits(scale);
++            bi[row * n_groups + g] = f32ToF16Bits(lo);
++            const wbase = row * (k / 8) + g * 8;
++            for (0..8) |wi| {
++                var packed_w: u32 = 0;
++                for (0..8) |ni| {
++                    const qf = @round((vals[wi * 8 + ni] - lo) * inv);
++                    const q: u32 = @intFromFloat(@max(0.0, @min(15.0, qf)));
++                    packed_w |= (q << @intCast(ni * 4));
++                }
++                w4[wbase + wi] = packed_w;
++            }
++        }
++    }
++    p.headk4_q = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(w4));
++    errdefer if (p.headk4_q) |*x| x.free();
++    p.headk4_s = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(sc));
++    errdefer if (p.headk4_s) |*x| x.free();
++    p.headk4_z = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(bi));
++    std.log.info("flashnext: HeadK4 4-bit vocab shadow quantized ({d}x{d}, {d:.1} MiB)", .{
++        v, k, @as(f64, @floatFromInt(p.headk4_q.?.len + p.headk4_s.?.len + p.headk4_z.?.len)) / (1024.0 * 1024.0),
++    });
++}
+diff --git a/zig/src/families/flashnext/cuda_prompt.zig b/zig/src/families/flashnext/cuda_prompt.zig
+index bda75b2..11ecf9f 100644
+--- a/zig/src/families/flashnext/cuda_prompt.zig
++++ b/zig/src/families/flashnext/cuda_prompt.zig
+@@ -186,6 +186,9 @@ pub const Engine = struct {
+             const head_src = if (try @import("cuda_head.zig").enabled()) try @import("cuda_head.zig").shard(head_tensor, world, rank) else head_tensor;
+             const head_fp8 = @import("sys").environment.read(bool, "TF_FLASHNEXT_HEAD_FP8", false) catch false;
+             e.head_q = if (head_fp8) try @import("cuda_projection.zig").denseFp8g(gpa, driver, head_src) else try @import("cuda_projection.zig").dense(gpa, driver, head_src);
++            if (@import("cuda_beast_env.zig").flag("TF_BEAST_HEADK4", false)) {
++                try @import("cuda_projection.zig").buildHeadK4(gpa, driver, head_src, &e.head_q);
++            }
+         } else if (head_tensor.dtype == .u32 and head_tensor.rank == 2 and head_tensor.dim(1) == dims / 4) {
+             if (try @import("cuda_head.zig").enabled()) return error.BadHeadSharding;
+             e.head_q = try @import("cuda_tfq3.zig").loadMlx8Dense(gpa, driver, &e.store, "language_model.lm_head", vocab, dims);
+-- 
+2.43.0
+
