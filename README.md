@@ -44,7 +44,7 @@ For full CUDA kernel sources, patches, benchmark JSONs, and negative results, se
 ## Quick Reference Workflow
 
 1. Run `SPARK2_SSH=<user>@<spark2> ROCE_PEER_IP=<spark2_roce_ip> ./scripts/01_preflight_2x_spark.sh`
-2. Build & patch the RoCE-enabled `cyberfrost-tp2:r6` image via `./scripts/02_build_and_patch.sh` and sync it to `spark-2`
+2. Build & patch the RoCE-enabled `cyberfrost-tp2:r7` image via `./scripts/02_build_and_patch.sh` and sync it to `spark-2`
 3. Deploy either profile on port `:8000`:
    - Speed-Max: `./scripts/03_deploy_port8000.sh profiles/cyberfrost-tp2-speed-max.env`
    - Quality-Max: `./scripts/03_deploy_port8000.sh profiles/cyberfrost-tp2-bf16-quality-max.env`
