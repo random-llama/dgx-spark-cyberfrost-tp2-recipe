@@ -1,7 +1,7 @@
 From a5277d3cccdc037f47649e78b58085973845f0bf Mon Sep 17 00:00:00 2001
 From: Random Llama Lab <lab@randomllama.local>
 Date: Fri, 11 Dec 2026 19:10:15 -0600
-Subject: [PATCH 3/6] r2: HotBP Dual-Plane (Hot-64 FP8G + Cold-192 NVFP4) + 18x
+Subject: [PATCH 3/7] r2: HotBP Dual-Plane (Hot-64 FP8G + Cold-192 NVFP4) + 18x
  NVFP4 BF16 RoCE AllReduce
 
 ---

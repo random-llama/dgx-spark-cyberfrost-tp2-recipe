@@ -1,0 +1,219 @@
+From 5faaf16ae70e2b110d3f5e426fa35c694f524e5b Mon Sep 17 00:00:00 2001
+From: Random Llama Lab <lab@randomllama.local>
+Date: Fri, 11 Dec 2026 21:42:27 -0600
+Subject: [PATCH 7/7] r7: wire dual-HCA tp_roce ibverbs GPU-doorbell AR into
+ flashnext + 1-token-per-SSE emission
+
+---
+ zig/build/cuda_engines.zig                    | 10 ++-
+ .../families/flashnext/cuda_collective.zig    | 69 +++++++++++++++++++
+ .../families/flashnext/cuda_lanes_load.zig    |  1 +
+ zig/src/server/chat_generation.zig            | 12 +++-
+ 4 files changed, 89 insertions(+), 3 deletions(-)
+
+diff --git a/zig/build/cuda_engines.zig b/zig/build/cuda_engines.zig
+index 3316889..6b0c424 100644
+--- a/zig/build/cuda_engines.zig
++++ b/zig/build/cuda_engines.zig
+@@ -51,7 +51,7 @@ pub fn lfm2Module(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std
+ }
+ 
+ /// Flash Next's CUDA family, sharing the maintained runtime and lane core.
+-pub fn flashnextModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, qwen_vision: *std.Build.Module, api: *std.Build.Module) *std.Build.Module {
++pub fn flashnextModuleWithTp(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, qwen_vision: *std.Build.Module, api: *std.Build.Module, tp_mod: *std.Build.Module) *std.Build.Module {
+     const m = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_launch.zig"), .target = target, .optimize = optimize, .link_libc = true });
+     m.addImport("cuda", cuda);
+     m.addImport("core", core);
+@@ -59,9 +59,15 @@ pub fn flashnextModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize
+     m.addImport("qwen_vision", qwen_vision);
+     m.addImport("living", core.import_table.get("living").?);
+     m.addImport("engine_api", api); // its disk image (cuda_disk.zig) names the rows store's types: family()'s, the server's
++    m.addImport("tp", tp_mod);
++    m.addImport("tp_kernel", @import("tp.zig").mailboxModule(b));
+     return m;
+ }
+ 
++pub fn flashnextModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, qwen_vision: *std.Build.Module, api: *std.Build.Module) *std.Build.Module {
++    return flashnextModuleWithTp(b, target, optimize, cuda, core, lanes, qwen_vision, api, @import("tp.zig").module(b, target, optimize, cuda));
++}
++
+ /// The CUDA engines a native server opens (native/cuda.zig), over the given runtime and families.
+ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, cuda: *std.Build.Module, core: *std.Build.Module, lanes: *std.Build.Module, nemotron: *std.Build.Module, heat: *std.Build.Module, qwen35: *std.Build.Module, qwen_vision: *std.Build.Module) struct { api: *std.Build.Module, engines: *std.Build.Module, canon: *std.Build.Module, verbs: *std.Build.Module } {
+     const api = qwen35.import_table.get("engine_api").?; // family()'s, so the server and qwen3_5 share one
+@@ -69,7 +75,7 @@ pub fn engines(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
+     const verbs = @import("tp.zig").verbsModule(b, target, optimize);
+     const glm = glmCudaShared(b, target, optimize, cuda, core, lanes, heat, api, canon, verbs);
+     // --drafter on Flash Next runs Qwen's DFlash2 drafter over its own host (families/flashnext/cuda_dflash.zig)
+-    const flashnext = flashnextModule(b, target, optimize, cuda, core, lanes, qwen_vision, api);
++    const flashnext = flashnextModuleWithTp(b, target, optimize, cuda, core, lanes, qwen_vision, api, @import("tp.zig").moduleWith(b, target, optimize, cuda, verbs));
+     flashnext.addImport("qwen35", qwen35);
+     const mod = b.createModule(.{
+         .root_source_file = b.path("zig/src/native/cuda.zig"),
+diff --git a/zig/src/families/flashnext/cuda_collective.zig b/zig/src/families/flashnext/cuda_collective.zig
+index 7f6db9c..64c4bea 100644
+--- a/zig/src/families/flashnext/cuda_collective.zig
++++ b/zig/src/families/flashnext/cuda_collective.zig
+@@ -3,6 +3,9 @@ const std = @import("std");
+ const cuda = @import("cuda");
+ const wire = @import("cuda_rank_wire.zig");
+ const nccl = cuda.nccl;
++const tp = @import("tp");
++const tp_kernel = @import("tp_kernel");
++const beast_env = @import("cuda_beast_env.zig");
+ 
+ const Advanced = struct {
+     ncclCommInitRankConfig: *const fn (*nccl.Comm, c_int, nccl.UniqueId, c_int, *nccl.Config) callconv(.c) nccl.Result,
+@@ -130,6 +133,7 @@ pub const Collective = struct {
+     reg_handles: [8]?*anyopaque = @splat(null),
+     reg_count: usize = 0,
+     ipc: ?IpcState = null,
++    roce: ?*tp.roce.Roce = null,
+     comm: nccl.Comm = null,
+     link: wire.Link,
+     peers: wire.Group = .{},
+@@ -390,7 +394,52 @@ pub const Collective = struct {
+         if (host_raw) |hr| _ = d.api.cuMemFreeHost(hr);
+     }
+ 
++    /// Optional 2-rank cross-node RoCE v2 ibverbs GPU-doorbell collective (tp_roce) for small decode/verify AllReduces.
++    pub fn initRoce(c: *Collective, d: *const cuda.Driver) void {
++        if (c.failed or c.comm == null or c.world != 2 or c.ipc != null) return;
++        if (!beast_env.flag("TF_BEAST_ROCE_AR", false)) return;
++        const img = tp_kernel.mailbox;
++        if (img.len == 0) {
++            std.log.warn("flashnext: TF_BEAST_ROCE_AR=1 requested but tp_kernel.mailbox is empty (rebuild with -Dtp-nvcc)", .{});
++            return;
++        }
++        var cfg = tp.Config.fromEnvFor(@intCast(c.world), @intCast(c.rank)) catch |e| {
++            std.log.warn("flashnext: tp_roce config failed ({t}), staying on NCCL", .{e});
++            return;
++        };
++        cfg = cfg.resolved();
++        var b = tp.Bootstrap.open(cfg) catch |e| {
++            std.log.warn("flashnext: tp_roce bootstrap failed ({t}), staying on NCCL", .{e});
++            return;
++        };
++        defer b.close();
++        var specs: [tp.roce_verbs.max_hcas]tp.roce_verbs.HcaSpec = undefined;
++        const n_specs = tp.roce_pick.resolve(cfg, &b, &specs) catch |e| {
++            std.log.warn("flashnext: tp_roce HCA resolve failed ({t}), staying on NCCL", .{e});
++            return;
++        };
++        const opts: tp.roce.Options = .{
++            .wire = .verbs,
++            .hcas = specs[0..n_specs],
++            .traffic_class = cfg.roce_tc,
++            .cpu = cfg.roce_cpu,
++            .max_bytes = cfg.mailbox_max_bytes,
++            .timeout_ns = cfg.mailbox_timeout_ns,
++            .fast = cfg.roce_fast,
++            .blocks = cfg.roce_blocks,
++        };
++        const r = tp.roce.Roce.init(d, &b, img, opts) catch |e| {
++            std.log.warn("flashnext: tp_roce init failed ({t}), staying on NCCL", .{e});
++            return;
++        };
++        c.roce = r;
++        std.log.info("flashnext: tp_roce ACTIVE rank={d}/2 slot={d} KiB hcas={d} fast=0x{x} blocks={d}", .{
++            c.rank, r.slot_bytes / 1024, n_specs, cfg.roce_fast, cfg.roce_blocks,
++        });
++    }
++
+     pub fn abort(c: *Collective) void {
++        if (c.roce) |r| r.abort();
+         c.failed = true;
+         if (c.ipc) |*ipc| ipc.signalAbort();
+         c.deregisterBuffers();
+@@ -407,6 +456,10 @@ pub const Collective = struct {
+     pub fn deinit(c: *Collective) void {
+         // Abort is local and also releases an idle communicator if its peer exited first.
+         c.abort();
++        if (c.roce) |r| {
++            r.deinit();
++            c.roce = null;
++        }
+         if (c.ipc) |*ipc| {
+             ipc.deinit(c.world, c.rank);
+             c.ipc = null;
+@@ -504,6 +557,10 @@ pub const Collective = struct {
+     pub fn gather(c: *Collective, stream: cuda.Stream, local: u64, out: u64, count: usize) !void {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
++        if (c.roce) |r| if (count * 2 <= r.slot_bytes and (count & 7) == 0) {
++            r.allGatherBytes(local, out, count * 2, stream.handle) catch return error.RankDisconnected;
++            return;
++        };
+         if (c.ipc) |ipc| if (ipc.push and (count & 7) == 0) {
+             if (ipc.gather_bf16_r0) |gf| {
+                 var a: cuda.Args = .{};
+@@ -525,6 +582,10 @@ pub const Collective = struct {
+     pub fn gatherF32(c: *Collective, stream: cuda.Stream, local: u64, out: u64, count: usize) !void {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
++        if (c.roce) |r| if (count * 4 <= r.slot_bytes and (count & 3) == 0) {
++            r.allGatherBytes(local, out, count * 4, stream.handle) catch return error.RankDisconnected;
++            return;
++        };
+         if (c.ipc) |ipc| if (ipc.gather_u32) |gf| if (count <= IpcState.sh_max_u32) {
+             var a: cuda.Args = .{};
+             for (ipc.peers) |p| a.add(p);
+@@ -558,6 +619,10 @@ pub const Collective = struct {
+     pub fn sum(c: *Collective, stream: cuda.Stream, values: u64, count: usize) !void {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
++        if (c.roce) |r| if (count * 4 <= r.slot_bytes and (count & 3) == 0) {
++            r.sum(values, values, count, .f32, stream.handle) catch return error.RankDisconnected;
++            return;
++        };
+         errdefer c.abort();
+         try c.submitFast(c.lib.api.ncclAllReduce(values, values, count, .f32, .sum, c.comm, stream.handle));
+     }
+@@ -747,6 +812,10 @@ pub const Collective = struct {
+     pub fn sumBf16(c: *Collective, stream: cuda.Stream, values: u64, count: usize) !void {
+         if (c.failed or c.comm == null) return error.RankDisconnected;
+         if (count == 0) return;
++        if (c.roce) |r| if (count * 2 <= r.slot_bytes and (count & 7) == 0) {
++            r.sum(values, values, count, .bf16, stream.handle) catch return error.RankDisconnected;
++            return;
++        };
+         if (c.ipc) |ipc| if ((count & 7) == 0) {
+             if (count <= IpcState.max_elems) {
+                 var a: cuda.Args = .{};
+diff --git a/zig/src/families/flashnext/cuda_lanes_load.zig b/zig/src/families/flashnext/cuda_lanes_load.zig
+index 4123fe6..a24e2c2 100644
+--- a/zig/src/families/flashnext/cuda_lanes_load.zig
++++ b/zig/src/families/flashnext/cuda_lanes_load.zig
+@@ -97,6 +97,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
+         if (s_init.head_local != 0 and s_init.head_rows > 0) r.collective.registerBuffer(s_init.head_local, s_init.head_rows * prompt.vocabulary);
+         r.collective.registerBuffer(s_init.y, (s_init.cap * s_init.slots + s_init.slots) * wt_.dims * 4);
+         r.collective.initIpc(driver, own.engine.batch_k.batch);
++        r.collective.initRoce(driver);
+     }
+     // the MTP head unless --no-drafts (TF_FLASHNEXT_DRAFTS and _CONFIDENCE: the chain's rule, 6 and -0.4)
+     if (o.drafts and (o.tp == 1 or o.rank == 0)) {
+diff --git a/zig/src/server/chat_generation.zig b/zig/src/server/chat_generation.zig
+index 7dc27b4..73f1427 100644
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -314,7 +314,17 @@ pub const Generation = struct {
+                 }) g.wrote_ns = now;
+             }
+             const tokens = chunk orelse continue;
+-            if (g.reason == null) try g.commit(tokens);
++            if (g.reason == null) {
++                const per_tok = if (std.c.getenv("TF_BEAST_SSE_PER_TOKEN")) |v| v[0] != '0' else true;
++                if (per_tok and g.sink != null and tokens.len > 1) {
++                    for (0..tokens.len) |ti| {
++                        if (g.reason != null) break;
++                        try g.commit(tokens[ti .. ti + 1]);
++                    }
++                } else {
++                    try g.commit(tokens);
++                }
++            }
+             _ = m.unread.fetchSub(@intCast(tokens.len), .monotonic); // written out: the lane host may run it again
+         }
+     }
+-- 
+2.43.0
+

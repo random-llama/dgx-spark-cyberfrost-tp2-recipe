@@ -10,7 +10,8 @@ For full CUDA kernel sources, patches, benchmark JSONs, and negative results, se
 | Profile | Config | `code200` C1 | `prose512` C1 | `json384` C1 | `T=1.0` Think | `C4` agg | `C8` agg | `C16` agg | `8K / 32K / 128K` Prefill | Quality / Hard / Tool-Eval |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | **`L0` Stock Baseline** | FP8 TP=2 (TCP NCCL, SSD PLE, MTP) | `45.2` | `34.4` | `44.6` | `41.8` | `72.9` | `164.9` | `290.1` | `2,960 / 3,114 / 2,844` | `7/7` / `17/21` / `92` |
-| **`Speed-Max` (Default)** | `100% BF16` Spine + `R3` W8A8 Shadow + `18x` BF16 AR + `mlock` PLE + `MTP` | **`139.3`** | **`92.1`** | **`144.5`** | **`137.5`** | **`239.7`** | **`347.0`** | **`554.3`** | **`5,556 / 5,303 / 4,954`** | **`7/7`** / `17/21` / **`89/100`** |
+| **`Speed-Max Overdrive` (`r7`, Default LIVE)** | **Dual-HCA `tp_roce` `ibverbs` GPU-doorbell + `FP8` Spine/HC/Head + `18x` AR + `mlock` PLE + `MTP` + Per-Token SSE** | **`190.0`** (`194.8` pk) | **`115.0`** (`125.0` pk) | **`187.0`** (`233.6` pk) | **`145.2`** (`166.6` T0.7) | **`311.9`** | **`479.1`** | **`660.5`** | **`5,587 / 5,297 / 4,956`** | **`7/7`** / `16/21` / *certifying* |
+| **`Speed-Max BF16` (`r6`)** | `100% BF16` Spine + `R3` W8A8 Shadow + `18x` BF16 AR + `mlock` PLE + `MTP` | **`139.3`** | **`92.1`** | **`144.5`** | **`137.5`** | **`239.7`** | **`347.0`** | **`554.3`** | **`5,556 / 5,303 / 4,954`** | **`7/7`** / `17/21` / **`89/100`** |
 | **`BF16 Quality-Max`** | Adds `R2b` `HotBP` (`Hot-64` FP8G `74.3%` energy + `Cold-192` NVFP4) | **`160.9`** | `87.4` | **`169.6`** | `116.2` | `228.5` | `342.0` | `514.4` | `5,069 / 4,897 / 4,610` | **`7/7`** / **`19/21`** |
 
 - **Speedup over Stock `L0`:** `3.08x` `code200`, `2.68x` `prose512`, `3.24x` `json384`, `3.29x` `C4`, `2.10x` `C8`, `1.91x` `C16`, `1.88x` `8K` prefill.

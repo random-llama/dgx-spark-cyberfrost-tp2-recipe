@@ -1,7 +1,7 @@
 From cc49da58f6b3d82e2b2272cb286995b2abec76ef Mon Sep 17 00:00:00 2001
 From: Random Llama Lab <lab@randomllama.local>
 Date: Fri, 11 Dec 2026 19:10:15 -0600
-Subject: [PATCH 4/6] r3: Roofline-Split W8A8 Prefill Shadow
+Subject: [PATCH 4/7] r3: Roofline-Split W8A8 Prefill Shadow
  (TF_BEAST_PREFILL_SHADOW=1, M>=128)
 
 ---
