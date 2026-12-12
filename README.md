@@ -14,7 +14,7 @@ For full CUDA kernel sources, patches, benchmark JSONs, and negative results, se
 | **`Speed-Max BF16` (`r6`)** | `100% BF16` Spine + `R3` W8A8 Shadow + `18x` BF16 AR + `mlock` PLE + `MTP` | **`139.3`** | **`92.1`** | **`144.5`** | **`137.5`** | **`239.7`** | **`347.0`** | **`554.3`** | **`5,556 / 5,303 / 4,954`** | **`7/7`** / `17/21` / **`89/100`** |
 | **`BF16 Quality-Max`** | Adds `R2b` `HotBP` (`Hot-64` FP8G `74.3%` energy + `Cold-192` NVFP4) | **`160.9`** | `87.4` | **`169.6`** | `116.2` | `228.5` | `342.0` | `514.4` | `5,069 / 4,897 / 4,610` | **`7/7`** / **`19/21`** |
 
-- **Speedup over Stock `L0`:** `3.08x` `code200`, `2.68x` `prose512`, `3.24x` `json384`, `3.29x` `C4`, `2.10x` `C8`, `1.91x` `C16`, `1.88x` `8K` prefill.
+- **Speedup over Stock `L0` (`Speed-Max Overdrive` `r7`, Default LIVE):** `4.20x` `code200`, `3.34x` `prose512`, `4.19x` `json384`, `4.28x` `C4`, `2.91x` `C8`, `2.28x` `C16`, `1.89x` `8K` prefill.
 - **Verification:** `0` GPU Xids across both Sparks, `0 B` PTXAS register spills across all new `sm_121a` kernels, `11/11` Zig host unit test suites PASS.
 - **Local Best-of-2 Consensus (`router-cyber-max`):** Optional Llama Router lane dispatching 2 parallel `xhigh` trajectories locally (`0` cloud calls) verified at **`8/8` (100%)** on hard math/code/JSON/SQL checks alongside `Doctor 9/9 PASS` and `Watchdog 8/8 PASS`.
 
@@ -44,7 +44,7 @@ For full CUDA kernel sources, patches, benchmark JSONs, and negative results, se
 ## Quick Reference Workflow
 
 1. Run `SPARK2_SSH=<user>@<spark2> ROCE_PEER_IP=<spark2_roce_ip> ./scripts/01_preflight_2x_spark.sh`
-2. Build & patch the RoCE-enabled `cyberfrost-tp2:r6` image via `./scripts/02_build_and_patch.sh` and sync it to `spark-2`
+2. Build & patch the RoCE-enabled `cyberfrost-tp2:r7` image via `./scripts/02_build_and_patch.sh` and sync it to `spark-2`
 3. Deploy either profile on port `:8000`:
    - Speed-Max: `./scripts/03_deploy_port8000.sh profiles/cyberfrost-tp2-speed-max.env`
    - Quality-Max: `./scripts/03_deploy_port8000.sh profiles/cyberfrost-tp2-bf16-quality-max.env`

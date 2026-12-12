@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # Reference lab build script: clones MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark, applies
-# patches 0001..0006, and builds the RoCE-enabled cyberfrost-tp2:r6 image on spark-1.
+# patches 0001..0007, and builds the RoCE-enabled cyberfrost-tp2:r7 image on spark-1.
 
 WORKDIR="${WORKDIR:-$HOME/cyberfrost-tp2-lab}"
-IMAGE="${IMAGE:-cyberfrost-tp2:r6}"
+IMAGE="${IMAGE:-cyberfrost-tp2:r7}"
 RECIPE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 mkdir -p "$WORKDIR"
@@ -15,10 +15,10 @@ if [ ! -d Qwen4-35B-FP8-DGX-Spark ]; then
   git clone https://github.com/MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark.git
 fi
 
-echo "=== Applying patches 0001..0006 onto TensorFold source ==="
+echo "=== Applying patches 0001..0007 onto TensorFold source ==="
 if [ ! -d TensorFold-work ]; then
   echo "Extract TensorFold source tree from upstream build context into $WORKDIR/TensorFold-work first,"
-  echo "then re-run this script to apply $RECIPE_DIR/patches/0001..0006 and build $IMAGE."
+  echo "then re-run this script to apply $RECIPE_DIR/patches/0001..0007 and build $IMAGE."
   exit 1
 fi
 
