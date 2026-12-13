@@ -1,0 +1,298 @@
+diff --git a/zig/src/families/flashnext/cuda_batch.zig b/zig/src/families/flashnext/cuda_batch.zig
+index b3b741d..002eb72 100644
+--- a/zig/src/families/flashnext/cuda_batch.zig
++++ b/zig/src/families/flashnext/cuda_batch.zig
+@@ -1011,7 +1011,7 @@ pub fn Pass(comptime Tri: type) type {
+                     (next_is_ple and dims == 2048 and streams == 4 and (if (self.m.collective) |c| c.canFusedHcWb(n) else false)));
+             // All ranks agree on Region-2 FUSE_HC_WB alignment at Layer 39 (keep_tail mirrors leader hooks.streams != 0).
+             const next_wb_all = layer + 1 < self.m.layers.len or
+-                ((self.hooks.streams != 0 or self.hooks.keep_tail) and self.hooks.logits != .all and std.meta.eql(next_keep, HcKeep{}));
++                ((self.hooks.streams != 0 or self.hooks.keep_tail) and self.hooks.logits != .all and self.hooks.prompt_score == null and std.meta.eql(next_keep, HcKeep{}));
+             self.defer_moe_ar2 = keep.moe_branch == 0 and self.addAt(layer) == null and !next_fuses and next_wb_all and
+                 dims == 2048 and streams == 4 and (if (self.m.collective) |c| c.canAr2HcWb(n) else false);
+             self.cur_layer = layer;
+@@ -1026,7 +1026,7 @@ pub fn Pass(comptime Tri: type) type {
+         /// A non-final prompt chunk that nothing taps: its last layer's MLP stream and experts go unread (all TP ranks agree).
+         fn unreadTail(self: *const Self) bool {
+             const h = self.hooks;
+-            return h.logits == .none and h.streams == 0 and h.keep == null and h.moe_add == null and !h.keep_tail;
++            return h.logits == .none and h.streams == 0 and h.keep == null and h.moe_add == null and !h.keep_tail and h.prompt_score == null;
+         }
+ 
+         pub fn complete(self: *Self) !void {
+diff --git a/zig/src/families/flashnext/cuda_batch_head.zig b/zig/src/families/flashnext/cuda_batch_head.zig
+index e86e3f1..63c3cb7 100644
+--- a/zig/src/families/flashnext/cuda_batch_head.zig
++++ b/zig/src/families/flashnext/cuda_batch_head.zig
+@@ -13,6 +13,34 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+     const s = self.s;
+     const n = self.rows;
+     const mixer_keep: HcKeep = if (self.hooks.keep) |kp| kp.mixer else .{};
++    if (self.hooks.prompt_score) |ps| {
++        const hc = @import("cuda_batch_hc.zig");
++        const fused_head = hc.fuses(self, self.m.mixer, n, mixer_keep);
++        if (fused_head) {
++            try hc.writebackNorm(self, self.m.mixer, 0, n);
++            try hc.readoutNative(self, self.m.mixer, 0, n);
++        } else {
++            try self.writeback(0, n);
++            try self.readout(self.m.mixer, 0, n);
++        }
++        const step_rows: usize = @min(s.head_rows, 32);
++        var r: usize = 0;
++        while (r < n) : (r += step_rows) {
++            const b = @min(step_rows, n - r);
++            try projectHeadAt(self, r, ps.out_buf, b);
++            if (ps.call) |cb| if (r < ps.count) {
++                try cb(ps.ctx.?, ps.out_buf, r, @min(b, ps.count - r));
++            };
++            if (r + b == n) if (logits_host) |lh| {
++                try self.complete();
++                if (self.m.collective == null or self.m.collective.?.rank == 0) {
++                    const d = self.stream.d;
++                    try @import("cuda_prompt_lp_io.zig").downloadRow(d, ps.out_buf + (b - 1) * vocab * 2, std.mem.sliceAsBytes(lh)[0 .. vocab * 2]);
++                }
++            };
++        }
++        return;
++    }
+     switch (self.hooks.logits) {
+         .none => {
+             if (self.hooks.streams == 0 and mixer_keep.h == 0) {
+@@ -123,6 +151,34 @@ pub fn head(self: anytype, logits_host: ?[]u8) !void {
+     }
+ }
+ 
++/// Exact full-vocab projection for rows [row0, row0 + n) into `out` (TP=1 and TP=2 SHARD_HEAD=1).
++pub fn projectHeadAt(self: anytype, row0: usize, out: u64, n: usize) !void {
++    const s = self.s;
++    const mixed_ptr = s.mixed + row0 * dims * 2;
++    const xsm_ptr = s.xsm + row0 * (dims / 32) * 4;
++    if (self.m.head.n == vocab) {
++        _ = try self.lane(mixed_ptr, xsm_ptr, self.m.head, out, s.dummy, n, 1);
++        return;
++    }
++    const c = self.m.collective orelse return error.TensorParallelUnavailable;
++    const shard = self.m.head.n;
++    if (shard == 0 or vocab % shard != 0) return error.UnexpectedTensor;
++    const world = vocab / shard;
++    if ((world != 2 and world != 4) or n > s.cap or n > s.head_rows) return error.UnexpectedTensor;
++    _ = try self.lane(mixed_ptr, xsm_ptr, self.m.head, s.head_local, s.dummy, n, 1);
++    if (n == 1) {
++        try c.gather(self.stream, s.head_local, out, shard);
++        return;
++    }
++    const y_bytes = (s.cap * s.slots + s.slots) * dims * 4;
++    if (n * vocab * 2 <= y_bytes) {
++        try c.gather(self.stream, s.head_local, s.y, n * shard);
++        try @import("cuda_batch_ops.zig").unpackHeadGather(self.k, self.stream, s.y, out, world, n, shard);
++        return;
++    }
++    for (0..n) |r| try c.gather(self.stream, s.head_local + r * shard * 2, out + r * vocab * 2, shard);
++}
++
+ /// Column tiles keep their own reduction order; one batched gather + unpack restores global vocabulary order for TP2/TP4.
+ pub fn projectHead(self: anytype, out: u64, n: usize) !void {
+     const s = self.s;
+diff --git a/zig/src/families/flashnext/cuda_batch_state.zig b/zig/src/families/flashnext/cuda_batch_state.zig
+index 57d36cb..acb6984 100644
+--- a/zig/src/families/flashnext/cuda_batch_state.zig
++++ b/zig/src/families/flashnext/cuda_batch_state.zig
+@@ -190,6 +190,15 @@ pub const Hooks = struct {
+     head_reduce: u8 = 0,
+     /// Forces Layer 39 MoE tail to run even when logits == .none and streams == 0 (TP followers matching leader MTP streams).
+     keep_tail: bool = false,
++    /// Chunked exact prompt_logprobs scoring on TP=1 and TP=2 (SHARD_HEAD=1): projects 32 rows at a time into out_buf.
++    prompt_score: ?PromptScore = null,
++};
++
++pub const PromptScore = struct {
++    count: usize = 0,
++    out_buf: u64 = 0,
++    ctx: ?*anyopaque = null,
++    call: ?*const fn (ctx: *anyopaque, out_logits: u64, row_start: usize, n_rows: usize) anyerror!void = null,
+ };
+ 
+ /// Rows a layer's pending-row log holds, and the pending count past which a chain stores its state in place.
+diff --git a/zig/src/families/flashnext/cuda_lanes.zig b/zig/src/families/flashnext/cuda_lanes.zig
+index 480e6c4..289aadc 100644
+--- a/zig/src/families/flashnext/cuda_lanes.zig
++++ b/zig/src/families/flashnext/cuda_lanes.zig
+@@ -33,6 +33,7 @@ pub fn Namespace(comptime Tri: type) type {
+         pub const prompt_rows: u32 = @intCast(prompt.batch.default_chunk);
+         /// The prompt cache's copies of a stream's state (cuda_snap.zig), called with `Loaded.target`.
+         pub const snap_bytes = snaps.bytes;
++        pub const snap_tail = "TF_FLASHNEXT_SNAP_TAIL";
+         pub const snap_repeat_min: u32 = 16;
+         pub const snap_intermediate = snap.ladder;
+         pub const snap_save = snaps.save;
+@@ -179,6 +180,11 @@ pub fn Namespace(comptime Tri: type) type {
+             /// --slide: the pocket's layout, from config.json at load.
+             lay: living.Layout = undefined,
+             kv: kvl.State = .{},
++            /// Lazy exact prompt_logprobs GPU scorer (Rank 0 / TP=1 only).
++            sample_mod: ?cuda.Module = null,
++            draws: ?cuda.sample.Draws = null,
++            prompt_out: ?cuda.HostBuffer = null,
++            prompt_out_dev: u64 = 0,
+ 
+             pub fn tri(self: *Cuda) Tri {
+                 return .{ .set = if (self.set) |*x| x else null, .own = &self.glue, .s = self.stream };
+@@ -227,6 +233,7 @@ pub fn Namespace(comptime Tri: type) type {
+                     .prepare_features = lane_taps.prepare,
+                     .features = lane_taps.features,
+                     .prefill_features = lane_taps.prefill,
++                    .prompt_rows = true,
+                 };
+                 const ranked_table = comptime @import("cuda_score.zig").withoutScore(scoring_table);
+                 return .{ .ptr = self, .warm_images = false, .proposal_head = if (self.head) |h| &h.service else null, .first_before_draft = mtp.firstEarly(), .defer_keep_to_draft = self.ranks != null, .vtable = if (self.ranks == null) &scoring_table else &ranked_table };
+@@ -287,7 +294,7 @@ pub fn Namespace(comptime Tri: type) type {
+                 if (ids.len == 0 or ids.len + s.max_new > self.context) return error.PromptTooLong;
+                 const gop = try self.lanes.getOrPut(self.gpa, s);
+                 if (gop.found_existing) dropLane(self, gop.value_ptr);
+-                const drafting = self.head != null and s.drafts;
++                const drafting = self.head != null and s.drafts and s.prompt_logprobs == null;
+                 // without the head's drafts, one row a stream a round: only a drafted window can rewind its states
+                 if (!drafting) {
+                     s.drafts = false;
+@@ -318,15 +325,19 @@ pub fn Namespace(comptime Tri: type) type {
+                 } else if (drafting) l.draft = if (from == .pool) try self.kv.pool.?.draft(&l.seq, cap) else try mtp.Draft.init(self.gpa, self.engine.driver, self.stream, cap, self.head.?.ids.len, self.engine.chunk, self.engine.heads);
+                 if (l.draft) |*d| d.label = s.id;
+                 s.cached = 0;
++                s.prompt_rows.clearRetainingCapacity();
++                if (s.prompt_logprobs != null) {
++                    try s.prompt_rows.ensureTotalCapacity(self.gpa, ids.len -| 1);
++                }
+                 // one rank restores first so a kept state's images skip the tower; ranks send every image's rows unfed
+-                if (self.ranks == null) try snaps.resumeKept(self, s, l, ids.len);
++                if (self.ranks == null and s.prompt_logprobs == null) try snaps.resumeKept(self, s, l, ids.len);
+                 if (s.images.len != 0) {
+                     const v = self.vision orelse return error.VisionNotEnabled;
+                     l.seq.media = try v.state(ids, s.images, if (self.ranks == null) l.filled.? else 0);
+                     if (self.ranks) |r| try r.setMedia(&l.seq);
+                 }
+                 if (l.draft) |*d| d.media = if (l.seq.media) |*m| m.view() else null;
+-                if (self.ranks != null) try snaps.resumeKept(self, s, l, ids.len);
++                if (self.ranks != null and s.prompt_logprobs == null) try snaps.resumeKept(self, s, l, ids.len);
+                 return l;
+             }
+             /// One prompt chunk, rows picked as it starts (busy for a warm pass), cut at an unkept mark; true at last.
+@@ -340,17 +351,58 @@ pub fn Namespace(comptime Tri: type) type {
+                 const rows = @import("cuda_chunk.zig").passRows(&self.lanes, s, if (s.yield_check == null) self.engine.chunk else self.engine.busy_chunk, self.engine.busy_chunk);
+                 var marks: [prompt.batch.max_marks]prompt.batch.Mark = .{ .{}, .{} };
+                 defer snaps.dropPrepared(self, l);
+-                const cut = snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks);
++                const cut_raw = if (s.prompt_logprobs == null) snaps.cut(self, s, l, ids, at, @min(ids.len, at + rows), &marks) else null;
++                const cut = .{ .stop = if (cut_raw) |c| c.stop else @min(ids.len, at + rows), .kept = if (cut_raw) |c| c.kept else @as(usize, 0) };
+                 const last = cut.stop == ids.len;
+                 self.engine.ngram.warmAhead(ids, cut.stop, @min(ids.len, cut.stop + rows));
+-                if (l.draft) |*d| {
++                if (s.prompt_logprobs != null) {
++                    const lp_batch: usize = 32;
++                    const row_w: usize = lanes.logprob.words;
++                    if (self.draws == null) {
++                        var m = try cuda.Module.load(self.engine.driver, cuda.kernels.sample);
++                        errdefer m.unload();
++                        const dr = try cuda.sample.Draws.resolve(m);
++                        var hb = try cuda.HostBuffer.allocMapped(self.engine.driver, lp_batch * (row_w + 1) * 4);
++                        errdefer hb.free();
++                        self.prompt_out_dev = try hb.device();
++                        self.sample_mod = m;
++                        self.draws = dr;
++                        self.prompt_out = hb;
++                    }
++                    const ScoreCtx = struct {
++                        cuda: *Cuda,
++                        stream: *lanes.Stream,
++                        next_ids: []const u32,
++                        fn score(ctx_ptr: *anyopaque, out_logits: u64, row_start: usize, n_rows: usize) anyerror!void {
++                            const sc: *@This() = @ptrCast(@alignCast(ctx_ptr));
++                            const words_buf = sc.cuda.prompt_out.?.slice(u32);
++                            const picks_off = lp_batch * row_w;
++                            @memcpy(words_buf[picks_off .. picks_off + n_rows], sc.next_ids[row_start .. row_start + n_rows]);
++                            const k = sc.stream.prompt_logprobs.?;
++                            try sc.cuda.draws.?.logprobRows(sc.cuda.stream, out_logits, prompt.vocabulary, sc.cuda.prompt_out_dev + picks_off * 4, k, true, sc.cuda.prompt_out_dev, n_rows);
++                            try sc.cuda.stream.synchronize();
++                            for (0..n_rows) |i| {
++                                sc.stream.prompt_rows.appendAssumeCapacity(lanes.LogprobRow.fromWords(words_buf[i * row_w ..][0..row_w], sc.next_ids[row_start + i], k));
++                            }
++                        }
++                    };
++                    const next_end = @min(ids.len, cut.stop + 1);
++                    const next_ids = if (at + 1 < next_end) ids[at + 1 .. next_end] else ids[0..0];
++                    var sctx: ScoreCtx = .{ .cuda = self, .stream = s, .next_ids = next_ids };
++                    const ps: @import("cuda_batch_state.zig").PromptScore = .{ .count = next_ids.len, .out_buf = self.logits.ptr, .ctx = &sctx, .call = ScoreCtx.score };
++                    if (self.ranks) |r| {
++                        try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .prompt_score = ps });
++                    } else {
++                        try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .prompt_score = ps });
++                    }
++                } else if (l.draft) |*d| {
+                     try self.ops().prefillChunk(&l.seq, d, ids, at, cut.stop, marks);
+                 } else if (self.ranks) |r| {
+                     try r.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true });
+                 } else try self.engine.forward(Tri, self.tri(), &l.seq, ids[at..cut.stop], .{ .logits = if (last) .last else .none, .prompt = true, .marks = marks });
+                 l.filled = if (last) null else cut.stop;
+                 if (cut.kept > 0) try snaps.handOver(self, s, l, marks[0..cut.kept]);
+-                if (!last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
++                if (s.prompt_logprobs == null and !last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(cut.stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(cut.stop));
+                 return last;
+             }
+         };
+@@ -377,6 +429,8 @@ pub fn Namespace(comptime Tri: type) type {
+             own.parts.deinit(own.gpa);
+             own.engine.round_graph.clear();
+             own.logits.free();
++            if (own.prompt_out) |*hb| hb.free();
++            if (own.sample_mod) |*sm| sm.unload();
+             if (own.head) |h| h.deinit();
+             if (own.vision) |v| v.deinit();
+             if (own.ranks) |r| r.deinit();
+diff --git a/zig/src/families/flashnext/cuda_prompt_lp_io.zig b/zig/src/families/flashnext/cuda_prompt_lp_io.zig
+new file mode 100644
+index 0000000..220e69c
+--- /dev/null
++++ b/zig/src/families/flashnext/cuda_prompt_lp_io.zig
+@@ -0,0 +1,6 @@
++const std = @import("std");
++const cuda = @import("cuda");
++
++pub fn downloadRow(d: *const cuda.Driver, ptr: u64, dst: []u8) !void {
++    try cuda.memory.download(d, ptr, dst);
++}
+diff --git a/zig/src/families/flashnext/cuda_rank_engine.zig b/zig/src/families/flashnext/cuda_rank_engine.zig
+index 20c63bd..3017e67 100644
+--- a/zig/src/families/flashnext/cuda_rank_engine.zig
++++ b/zig/src/families/flashnext/cuda_rank_engine.zig
+@@ -319,7 +319,8 @@ pub const Session = struct {
+         try tokenIds(ids);
+         const fwd_flags: u32 = @backingInt(hooks.logits) |
+             (@as(u32, @intFromBool(hooks.prompt)) << 2) |
+-            (@as(u32, @intFromBool(hooks.streams != 0 or hooks.keep_tail)) << 3);
++            (@as(u32, @intFromBool(hooks.streams != 0 or hooks.keep_tail)) << 3) |
++            (@as(u32, @intFromBool(hooks.prompt_score != null)) << 4);
+         const h = try s.command(.{ .kind = .forward, .object = q.rank_id, .bytes = @intCast(ids.len * 4), .flags = fwd_flags }, std.mem.sliceAsBytes(ids));
+         errdefer s.poison();
+         try s.engine.forward(Tri, tri, q, ids, hooks);
+@@ -496,10 +497,12 @@ pub const Session = struct {
+                 defer s.gpa.free(ids);
+                 for (ids, 0..) |*v, i| v.* = std.mem.readInt(u32, payload[i * 4 ..][0..4], .little);
+                 try tokenIds(ids);
++                const has_ps = (h.flags & 16) != 0;
+                 try s.engine.forward(Tri, tri, q, ids, .{
+                     .logits = @fromBackingInt(@intCast(h.flags & 3)),
+                     .prompt = (h.flags & 4) != 0,
+                     .keep_tail = (h.flags & 8) != 0,
++                    .prompt_score = if (has_ps) .{ .out_buf = logits } else null,
+                 });
+             },
+             .round => {
+@@ -609,7 +612,7 @@ pub fn shape(h: wire.Header) !void {
+     switch (h.kind) {
+         .create => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.bytes != 0 or h.flags > 1) return error.BadRankFrame,
+         .media => if (h.object == 0 or h.arg == 0 or h.arg > prompt.max_tokens or h.flags != 0 or h.bytes == 0 or h.bytes % 12 != 0 or h.bytes / 12 > 64) return error.BadRankFrame,
+-        .forward => if (h.object == 0 or h.arg != 0 or h.bytes == 0 or h.bytes % 4 != 0 or (h.flags & ~@as(u32, 0x0f)) != 0 or ((h.flags & 3) != @backingInt(prompt.batch.Logits.last) and (h.flags & 3) != @backingInt(prompt.batch.Logits.none))) return error.BadRankFrame,
++        .forward => if (h.object == 0 or h.arg != 0 or h.bytes == 0 or h.bytes % 4 != 0 or (h.flags & ~@as(u32, 0x1f)) != 0 or ((h.flags & 3) != @backingInt(prompt.batch.Logits.last) and (h.flags & 3) != @backingInt(prompt.batch.Logits.none))) return error.BadRankFrame,
+         .verify => if (h.object == 0 or h.arg != 0 or h.flags != 0 or h.bytes == 0 or h.bytes % 4 != 0 or h.bytes / 4 > mtp.max_rows) return error.BadRankFrame,
+         .keep => if (h.object == 0 or h.arg == 0 or h.arg > mtp.max_rows or h.bytes != 0 or h.flags != 0) return error.BadRankFrame,
+         .keep_many => if (h.object != 0 or h.flags != 0 or h.arg == 0 or h.arg > 32 or h.bytes != 12 * h.arg) return error.BadRankFrame,
